@@ -101,9 +101,47 @@ local function addr_hex(obj)
     return nil
 end
 
+-- L5: truncate a UTF-8 string to at most max_bytes bytes without splitting a
+-- multi-byte code point (a broken tail would corrupt the native IPC label/hash).
+local function utf8_safe_truncate(s, max_bytes)
+    if #s <= max_bytes then return s end
+    local pos = 1
+    while pos <= #s do
+        local b = s:byte(pos)
+        local need = 1
+        if b >= 0xF0 then
+            need = 4
+        elseif b >= 0xE0 then
+            need = 3
+        elseif b >= 0xC0 then
+            need = 2
+        elseif b >= 0x80 then
+            -- Unexpected continuation byte (invalid UTF-8): stop before it.
+            return s:sub(1, pos - 1)
+        end
+        if pos + need - 1 > max_bytes then
+            return s:sub(1, pos - 1)
+        end
+        pos = pos + need
+    end
+    return s:sub(1, pos - 1)
+end
+
+-- L5: strip ALL control characters (< 0x20 and 0x7F) plus the IPC line separator
+-- '|', then truncate to 36 bytes without breaking UTF-8.
 local function sanitize_label(s)
-    s = tostring(s or ""):gsub("[\r\n|]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
-    if #s > 36 then s = s:sub(1, 36) end
+    s = tostring(s or "")
+    local out = {}
+    for i = 1, #s do
+        local b = s:byte(i)
+        if b < 0x20 or b == 0x7F or b == 0x7C then
+            out[#out + 1] = " "
+        else
+            out[#out + 1] = string.char(b)
+        end
+    end
+    s = table.concat(out):gsub(" +", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    if #s > 36 then s = utf8_safe_truncate(s, 36) end
     return s
 end
 
@@ -119,6 +157,11 @@ local SURVIVOR_GEOM_REFRESH_TICKS = 4
 local NATIVE_ABI_POLL_TICKS = 8
 local HOOK_RETRY_MAX_ATTEMPTS = 12
 local HOOK_RETRY_MAX_DELAY_TICKS = 32
+local STATUS_WRITE_INTERVAL_TICKS = 8       -- M16: ~2 s at the 250 ms loop interval
+local HOOK_NEVER_MATCHED_TICKS = 120        -- M10: 30 s at the 250 ms loop interval
+local MULT_HYSTERESIS_RATIO = 0.05          -- M4: ignore <= 5% multiplier jitter (crouch)
+local NATIVE_WRITE_FAIL_DISARM_COUNT = 3    -- H1: consecutive IPC write failures before latching OFF
+local ACK_BACKOFF_SCHEDULE = { 1, 2, 4, 8, 16 } -- M5: bounded retry backoff in ticks
 
 -- Runtime State
 local State = {
@@ -128,6 +171,8 @@ local State = {
         AbiOk = false,
         AbiStatus = "uninitialized",
         RestartRequired = false,
+        RestartKind = "none",        -- M6/M10: "abi" | "data" | "none"
+        HealthKnown = false,         -- M15: at least one fresh native health snapshot
         LastStatsSeq = 0,
         InstanceId = nil,
         ConfigGen = 0,
@@ -138,6 +183,20 @@ local State = {
         ResetStats = nil,
         WriteStats = nil,
         Disable = nil,
+        Reenable = nil,              -- M6: resets a data-only latch without restart
+        WarnCount = 0,               -- M6/M10 native diagnostics
+        LastWarnStatus = "",
+        TargetMatches = 0,
+        TargetSkips = 0,
+        ParamSizes = "",
+        WriteFailStreak = 0,         -- H1: consecutive IPC write failures
+        WriteFailDisarmed = false,   -- H1: CmdDisable already latched due to write failures
+        LastPushedEnabled = nil,     -- H1: last successfully acked "enabled" value
+        SyncFailCount = 0,           -- M5: consecutive native ack failures
+        LastSyncStatus = "",         -- M5: last ack failure status
+        SyncFailWarned = false,
+        AckBackoffUntil = 0,         -- M5: SyncTick before which retries are suppressed
+        ReenableAttempts = 0,        -- M6: bounded CmdReenable attempts
     },
     Hooked = {},
     HookRetry = {},
@@ -150,6 +209,8 @@ local State = {
     LastRosterSig = "",
     LastFullSurvivorTick = -100,
     FallbackCarry = {},      -- [psHex] = float (only in explicit DegradedMode)
+    FallbackMultByPS = {},   -- L10: last degraded multiplier per player (carry reset)
+    MultMemory = {},         -- M4: last applied multiplier per player (jitter hysteresis)
     RoundToken = 1,
     LastWorldAddr = nil,
     LastMainPhase = -1,
@@ -162,10 +223,22 @@ local State = {
     PolicyReason = "initializing",
     LastPolicyLog = "",
     SessionCache = { info = nil, tick = 0, players = -1, gs_addr = nil, phase = -1, mode = -1 },
+    -- M3: the net mode is not reflected to Lua by this game build, so the offline
+    -- branch also requires a STABLE absence of the session in a world where an
+    -- online session was never observed.
+    SawSession = false,
+    NoSessionStreak = 0,
     SyncTick = 0,
     LastAbiPollTick = -100,
     WriteWarned = false,
     SyncErrorWarned = false,
+    SyncQueued = false,      -- H3: prevent queued GameThread callbacks accumulating
+    LoopErrorCount = 0,      -- H3: consecutive refresh-loop failures
+    LoggedOnce = {},         -- H3/L28: throttled log messages
+    HookNeverMatchedSince = nil, -- M10
+    HookNeverMatched = false,
+    HookNeverMatchedWarned = false,
+    Status = { Seq = 0, LastWriteTick = -100 }, -- M16: runtime\status.txt
     Hud = {
         Widget = nil,
         Border = nil,
@@ -179,6 +252,168 @@ local State = {
     ControlsRegistered = false,
     LoopRunning = false,
 }
+
+-- H3/L28: log one line per unique key for the whole session (throttled).
+local function log_once(key, msg)
+    if State.LoggedOnce[key] then return end
+    State.LoggedOnce[key] = true
+    log(msg)
+end
+
+-- M16: make a value safe for a single "key=value" status.txt line.
+local function sanitize_status_value(v)
+    v = tostring(v or "")
+    v = v:gsub("[%c]", " "):gsub("|", "/")
+    if #v > 160 then v = v:sub(1, 160) end
+    return v
+end
+
+-- M6/M10: normalize the native restart_kind field ("abi" | "data" | "none").
+local function normalize_restart_kind(kind)
+    if kind == "abi" or kind == "data" or kind == "none" then return kind end
+    return "none"
+end
+
+local function read_phase_and_mode(gs)
+    local phase, mode = -1, -1
+    if is_valid(gs) then
+        pcall(function() phase = gs.MainGamePhase end)
+        pcall(function() mode = gs.GameMode end)
+    end
+    if type(phase) ~= "number" then phase = -1 end
+    if type(mode) ~= "number" then mode = -1 end
+    return phase, mode
+end
+
+local function current_mode_label()
+    if State.Native.Loaded then return "native-prehook" end
+    if State.DegradedMode then return "degraded-posthook" end
+    return "disabled-no-native"
+end
+
+-- M3: normalize an ENetMode value from a number, enum userdata or string.
+local function normalize_net_mode(raw)
+    if type(raw) == "number" then return math.floor(raw) end
+    if type(raw) == "string" then
+        local low = raw:lower()
+        if low:find("standalone", 1, true) then return 0 end
+        if low:find("listen", 1, true) then return 1 end
+        if low:find("client", 1, true) then return 2 end
+        if low:find("dedicated", 1, true) then return 3 end
+        local n = tonumber(raw)
+        if n ~= nil then return math.floor(n) end
+        return nil
+    end
+    if raw == nil then return nil end
+    if type(raw) == "table" or type(raw) == "userdata" then
+        local cands = {}
+        pcall(function() cands[#cands + 1] = raw.Value end)
+        pcall(function() cands[#cands + 1] = raw:get() end)
+        for _, c in ipairs(cands) do
+            if type(c) == "number" then return math.floor(c) end
+            if type(c) == "string" then
+                local n = normalize_net_mode(c)
+                if n ~= nil then return n end
+            end
+            if type(c) == "table" or type(c) == "userdata" then
+                local v = nil
+                pcall(function() v = c.Value end)
+                if type(v) == "number" then return math.floor(v) end
+            end
+        end
+    end
+    return nil
+end
+
+-- M3: read the live net mode (NM_Standalone == 0) from GameState, then PC.
+local function read_net_mode(gs, pc)
+    local function extract(obj)
+        if not is_valid(obj) then return nil end
+        local raw, got = nil, false
+        pcall(function()
+            if type(obj.GetNetMode) == "function" then
+                raw, got = obj:GetNetMode(), true
+            else
+                raw, got = obj.NetMode, true
+            end
+        end)
+        if not got then return nil end
+        return normalize_net_mode(raw)
+    end
+    local nm = extract(gs)
+    if nm == nil then nm = extract(pc) end
+    return nm
+end
+
+-- M4: keep the previously applied multiplier for a player unless the newly
+-- computed one differs by more than 5%. The game's dynamic size/crouch lives on
+-- BodyCapsule, so capsule half-height jitter must not flip the multiplier
+-- mid-round. State.MultMemory is reset on world change and round start.
+local function apply_mult_hysteresis(ps_hex, new_mult)
+    if not ps_hex then return new_mult end
+    local prev = State.MultMemory[ps_hex]
+    if type(prev) == "number" and prev > 0
+        and math.abs(new_mult - prev) <= MULT_HYSTERESIS_RATIO * prev then
+        return prev
+    end
+    State.MultMemory[ps_hex] = new_mult
+    return new_mult
+end
+
+-- L28: reject stats ack files written by another game instance.
+local function stats_identity_ok(st)
+    local id = State.Native.InstanceId
+    if type(id) ~= "string" or id == "" then
+        return true -- instance id not known yet (initial startup read)
+    end
+    local file_id = st and st.instance_id
+    if type(file_id) ~= "string" or file_id == "" then
+        return false
+    end
+    return file_id:lower() == id:lower()
+end
+
+-- M6/M10/M15: absorb validated native diagnostics from stats.txt.
+local function absorb_native_stats(st, mark_health)
+    if not st then return end
+    local seq = tonumber(st.stats_seq)
+    if seq ~= nil then State.Native.LastStatsSeq = seq end
+    State.Native.RestartKind = normalize_restart_kind(st.restart_kind)
+    State.Native.WarnCount = tonumber(st.warn_count) or State.Native.WarnCount or 0
+    State.Native.LastWarnStatus = tostring(st.last_warn_status or State.Native.LastWarnStatus or "")
+    State.Native.TargetMatches = tonumber(st.target_matches) or State.Native.TargetMatches or 0
+    State.Native.TargetSkips = tonumber(st.target_skips) or State.Native.TargetSkips or 0
+    State.Native.ParamSizes = tostring(st.param_sizes or State.Native.ParamSizes or "")
+    State.Native.AbiOk = (st.abi_ok == "1")
+    if mark_health then State.Native.HealthKnown = true end
+end
+
+-- M9: the native side rejected our IPC file because its instance_id belongs to
+-- another game process. Treat as OFF (fail closed) but do NOT latch restart.
+local function handle_foreign_instance_status(st)
+    if not st or st.last_cmd_status ~= "foreign_config_instance" then return false end
+    State.FallbackDisabledReason = "foreign_instance_config"
+    log_once("foreign_instance_config",
+        "WARNING: Native side rejected IPC files as belonging to another game instance (last_cmd_status=foreign_config_instance); scaling OFF (reason=foreign_instance_config).")
+    return true
+end
+
+-- M6: a data-only native latch (restart_kind=data) is recoverable in-process via
+-- CmdReenable; an ABI latch still requires a game restart.
+local function try_data_reenable()
+    if State.Native.RestartKind ~= "data" then return false end
+    if not State.Native.Reenable then return false end
+    if State.Native.ReenableAttempts >= 3 then return false end
+    State.Native.ReenableAttempts = State.Native.ReenableAttempts + 1
+    local ok, err = pcall(State.Native.Reenable)
+    if not ok then
+        log_once("reenable_error", "WARNING: Native CmdReenable failed (" .. tostring(err) .. ").")
+        return false
+    end
+    State.Native.RestartRequired = false
+    log("Native data-only latch reset via CmdReenable; retrying native sync (attempt " .. tostring(State.Native.ReenableAttempts) .. ").")
+    return true
+end
 
 local function read_native_stats_status()
     local sf = io.open(MOD_ROOT .. "\\runtime\\stats.txt", "r")
@@ -205,15 +440,31 @@ local function read_native_stats_status()
     if malformed or #data_lines == 0 then
         return nil, "corrupt"
     end
-    if res.stats_seq ~= nil or res.checksum ~= nil then
-        if type(res.checksum) ~= "string" or res.checksum == "" then
-            return nil, "missing_checksum"
-        end
-        if SizeMath.fnv1a_32_lines(data_lines) ~= res.checksum then
-            return nil, "checksum_mismatch"
-        end
+    -- L28: an ack must contain BOTH stats_seq and checksum; a legacy/foreign
+    -- stats.txt without them is otherwise indistinguishable from a fresh ack.
+    if type(res.stats_seq) ~= "string" or res.stats_seq == ""
+        or type(res.checksum) ~= "string" or res.checksum == "" then
+        return nil, "missing_seq_or_checksum"
+    end
+    if SizeMath.fnv1a_32_lines(data_lines) ~= res.checksum then
+        return nil, "checksum_mismatch"
     end
     return res, nil
+end
+
+-- M6: if the native side reports a data-only latch (restart_kind=data), try the
+-- in-process CmdReenable and return a refreshed snapshot. ABI latches are left
+-- alone (they genuinely need a game restart).
+local function refresh_after_data_reenable(st)
+    if not st or State.Native.RestartKind ~= "data" then return st end
+    if not try_data_reenable() then return st end
+    if not pcall(State.Native.WriteStats) then return st end
+    local st2 = read_native_stats_status()
+    if st2 and stats_identity_ok(st2) then
+        absorb_native_stats(st2, true)
+        return st2
+    end
+    return st
 end
 
 local function handle_native_unavailable(reason)
@@ -302,6 +553,50 @@ local function write_text_file(path, content)
     return true
 end
 
+-- M16: console-free diagnostics. Written atomically (via write_text_file: tmp +
+-- rename with a .bak fallback) at most every ~2 s and on forced sync.
+-- Required "key=value" schema (ASCII keys, sanitized values, one per line):
+--   seq, mode, allowed, reason, phase, game_mode, players, active, native_hook,
+--   abi_ok, restart_kind, target_matches, sync_fail_count, hiders,
+--   hider=<ps_hex>|size=<%.2f>|mult=<%.2f>  (zero or more)
+-- M5/M10 additionally append last_sync_status=... and hook_never_matched=0|1.
+local function write_status_file(phase, mode, players, allowed, active, reason)
+    local lines = {}
+    local function add(k, v)
+        lines[#lines + 1] = k .. "=" .. sanitize_status_value(v)
+    end
+    State.Status.Seq = (State.Status.Seq or 0) + 1
+    add("seq", State.Status.Seq)
+    add("mode", current_mode_label())
+    add("allowed", allowed and "1" or "0")
+    add("reason", reason or "")
+    add("phase", phase)
+    add("game_mode", mode)
+    add("players", players)
+    add("active", active and "1" or "0")
+    add("native_hook", State.Native.Loaded and "1" or "0")
+    add("abi_ok", State.Native.AbiOk and "1" or "0")
+    add("restart_kind", normalize_restart_kind(State.Native.RestartKind))
+    add("target_matches", State.Native.TargetMatches or 0)
+    add("sync_fail_count", State.Native.SyncFailCount or 0)
+    local hider_keys = {}
+    for ps_hex, info in pairs(State.LastSizeByPS) do
+        if info and type(info.size) == "number" and type(info.mult) == "number" then
+            hider_keys[#hider_keys + 1] = ps_hex
+        end
+    end
+    table.sort(hider_keys)
+    add("hiders", #hider_keys)
+    for _, ps_hex in ipairs(hider_keys) do
+        local info = State.LastSizeByPS[ps_hex]
+        lines[#lines + 1] = string.format("hider=%s|size=%.2f|mult=%.2f", tostring(ps_hex), info.size, info.mult)
+    end
+    add("last_sync_status", State.Native.LastSyncStatus ~= "" and State.Native.LastSyncStatus or "unknown")
+    add("hook_never_matched", State.HookNeverMatched and "1" or "0")
+    State.Status.LastWriteTick = State.SyncTick
+    write_text_file(MOD_ROOT .. "\\runtime\\status.txt", table.concat(lines, "\n") .. "\n")
+end
+
 -- Load native pre-hook companion DLL
 local function init_native_hook()
     if State.Native.RestartRequired then
@@ -345,44 +640,88 @@ local function init_native_hook()
     if disable_fn then
         State.Native.Disable = disable_fn
     end
+    -- M6: optional export used to clear a data-only latch without a game restart.
+    local reenable_fn = package.loadlib(dll_path, "CmdReenable")
+    if reenable_fn then
+        State.Native.Reenable = reenable_fn
+    end
 
     if not ok_syms then
         handle_native_unavailable("missing_exports")
         return false
     end
 
+    -- L27: keep the previous run's stats.txt as stats.txt.prev and restore it if
+    -- hook/stats initialisation fails (previously it was deleted outright, losing
+    -- the last session's diagnostics and making the failure look like corruption).
     local stats_path = MOD_ROOT .. "\\runtime\\stats.txt"
+    local prev_stats_path = stats_path .. ".prev"
     local prev_st = read_native_stats_status()
     local prev_seq = (prev_st and tonumber(prev_st.stats_seq)) or State.Native.LastStatsSeq or 0
-    local removed_old = (os.remove(stats_path) == true)
+    os.remove(prev_stats_path)
+    local prev_renamed = (os.rename(stats_path, prev_stats_path) == true)
+    local function restore_prev_stats()
+        if not prev_renamed then return end
+        os.remove(stats_path)
+        if os.rename(prev_stats_path, stats_path) ~= true then
+            dlog("Failed to restore previous stats.txt from stats.txt.prev")
+        end
+    end
+    local function fail_init(reason)
+        restore_prev_stats()
+        handle_native_unavailable(reason)
+        return false
+    end
 
     local ok_call, call_err = pcall(ensure_fn)
     if not ok_call then
-        handle_native_unavailable("ensure_hook_error:" .. tostring(call_err))
-        return false
+        return fail_init("ensure_hook_error:" .. tostring(call_err))
     end
 
     local ok_ws, ws_err = pcall(State.Native.WriteStats)
     if not ok_ws then
         if State.Native.Disable then pcall(State.Native.Disable) end
-        handle_native_unavailable("stats_write_error:" .. tostring(ws_err))
-        return false
+        return fail_init("stats_write_error:" .. tostring(ws_err))
     end
 
     local st, st_err = read_native_stats_status()
     if not st then
         if State.Native.Disable then pcall(State.Native.Disable) end
-        handle_native_unavailable("stats_write_failed:" .. tostring(st_err))
-        return false
+        return fail_init("stats_write_failed:" .. tostring(st_err))
     end
+    absorb_native_stats(st)
 
     local new_seq = tonumber(st.stats_seq)
-    if new_seq ~= nil then
-        if not removed_old and new_seq <= prev_seq then
-            if State.Native.Disable then pcall(State.Native.Disable) end
-            handle_native_unavailable("stale_stats_file")
-            return false
-        end
+    if new_seq ~= nil and not prev_renamed and new_seq <= prev_seq then
+        if State.Native.Disable then pcall(State.Native.Disable) end
+        return fail_init("stale_stats_file")
+    end
+
+    -- M6: a data-only latch (restart_kind=data) is recoverable in-process; try
+    -- CmdReenable instead of staying disabled / latching "restart the game".
+    if State.Native.RestartKind == "data" then
+        st = refresh_after_data_reenable(st)
+    end
+
+    if State.Native.RestartKind == "abi" or st.restart_required == "1" then
+        -- Permanent ABI-class latch: restart required.
+        if State.Native.Disable then pcall(State.Native.Disable) end
+        State.Native.RestartRequired = true
+        return fail_init(st.abi_status or "restart_required")
+    end
+    if State.Native.RestartKind == "data" then
+        -- Data-only latch that CmdReenable could not clear: fail closed WITHOUT
+        -- the permanent restart latch, keeping the precise reason visible.
+        restore_prev_stats()
+        State.Native.Loaded = false
+        State.Native.AbiOk = false
+        State.Native.AbiStatus = st.abi_status or "data_latch"
+        State.Native.RestartRequired = false
+        State.DegradedMode = false
+        State.FallbackDisabledReason = "native_data_latch"
+        log_once("native_data_latch",
+            "WARNING: Native data-only latch could not be reset (CmdReenable unavailable/failed); scaling OFF (reason=native_data_latch).")
+        return false
     end
 
     if st.hook_registered ~= "1" or st.abi_ok ~= "1" then
@@ -391,22 +730,24 @@ local function init_native_hook()
             if State.Native.Disable then pcall(State.Native.Disable) end
             State.Native.RestartRequired = true
         end
-        handle_native_unavailable(st_reason)
-        return false
+        return fail_init(st_reason)
     end
 
     State.Native.Loaded = true
     State.Native.AbiOk = true
     State.Native.AbiStatus = st.abi_status or "ok"
-    State.Native.RestartRequired = (st.restart_required == "1")
-    State.Native.LastStatsSeq = new_seq or 0
+    State.Native.RestartRequired = false
+    State.Native.HealthKnown = true
+    State.Native.LastStatsSeq = new_seq or State.Native.LastStatsSeq
     State.Native.InstanceId = st.instance_id
     State.Native.ConfigGen = tonumber(st.config_gen) or State.Native.ConfigGen
     State.Native.MultGen = tonumber(st.mult_gen) or State.Native.MultGen
     State.DegradedMode = false
     State.FallbackDisabledReason = nil
-    log(string.format("Native ProcessLocalScriptFunction pre-hook armed (ue4ss=%s, abi=%s).",
-        tostring(st.ue4ss_version or "?"), State.Native.AbiStatus))
+    -- L27: this run's stats.txt is authoritative once the hook is armed.
+    os.remove(prev_stats_path)
+    log(string.format("Native ProcessLocalScriptFunction pre-hook armed (ue4ss=%s, abi=%s, instance=%s).",
+        tostring(st.ue4ss_version or "?"), State.Native.AbiStatus, tostring(st.instance_id or "?")))
     return true
 end
 
@@ -435,7 +776,34 @@ local function check_has_authority(gs)
     return ok and auth == true
 end
 
-local function read_session_info(gs)
+-- M1: resolve the live session subsystem from the current GameState/GameInstance
+-- instead of trusting FindFirstOf (which can return a CDO or an object belonging
+-- to another GameInstance). Re-resolved on every session-cache refresh.
+local function resolve_session_subsystem(gs)
+    local sub = nil
+    if is_valid(gs) then
+        pcall(function()
+            local sbl = StaticFindObject("/Script/Engine.Default__SubsystemBlueprintLibrary")
+            local sub_cls = StaticFindObject("/Script/OnlineSubsystemBlueprints.OnlineSessionSubsystem")
+            if is_valid(sbl) and is_valid(sub_cls) then
+                local candidate = sbl:GetGameInstanceSubsystem(gs, sub_cls)
+                if is_valid(candidate) then sub = candidate end
+            end
+        end)
+    end
+    if not is_valid(sub) then
+        local fallback = FindFirstOf("OnlineSessionSubsystem")
+        if is_valid(fallback) then sub = fallback end
+    end
+    return sub
+end
+
+-- C1/H2/M3/L26: read the session settings with BOTH supported shapes.
+-- UE4SS v4.0.0 returns val.Settings as a plain Lua TABLE (13 entries,
+-- keys=RemoteUnrealParam userdata, values=LocalUnrealParam userdata, both need
+-- :get()). The ForEach object shape is kept for other UE4SS builds.
+-- All failures are reported with a precise state (fail-closed in size_math).
+local function read_session_info(gs, pc)
     local info = {
         state = "no_subsystem",
         has_session = false,
@@ -444,6 +812,7 @@ local function read_session_info(gs)
         is_private = nil,
         session_tag = nil,
         supports_mods = nil,
+        net_mode = nil,
     }
     if is_valid(gs) and gs.PlayerArray then
         local ok_cnt, cnt = pcall(function() return gs.PlayerArray:GetArrayNum() end)
@@ -451,8 +820,11 @@ local function read_session_info(gs)
             info.player_count = cnt
         end
     end
+    -- M3: capture the live net mode; the offline branch in size_math only accepts
+    -- NM_Standalone == 0 (or an explicit allow_lan_without_session opt-in).
+    info.net_mode = read_net_mode(gs, pc)
 
-    local sub = FindFirstOf("OnlineSessionSubsystem")
+    local sub = resolve_session_subsystem(gs)
     if not is_valid(sub) then
         info.state = "no_subsystem"
         return info
@@ -463,50 +835,123 @@ local function read_session_info(gs)
         info.state = "read_error"
         return info
     end
-    if not is_valid(res) then
+    -- The result is normally a UObject, but tolerate a plain table exposing
+    -- GetValue() (as returned by some UE4SS builds / used by the test fixture).
+    local res_readable = is_valid(res) or (type(res) == "table" and type(res.GetValue) == "function")
+    if not res_readable then
+        -- A transiently nil session object is NOT proof of offline play; the
+        -- policy gates the offline branch on the net mode (M3).
         info.state = "no_session"
         return info
     end
 
     local ok_val, val = pcall(function() return res:GetValue() end)
     if not ok_val or not val then
-        info.state = "read_error"
+        info.state = "get_value_failed"
         return info
     end
 
     info.state = "active"
     info.has_session = true
     info.settings_complete = false
-    local lib = StaticFindObject("/Script/OnlineSubsystemBlueprints.Default__RedpointOSSv1BlueprintFunctionLibrary")
-    local ok_iter = pcall(function()
-        local settings = val.Settings
-        if settings and settings.ForEach then
-            settings:ForEach(function(k, v)
-                local key_name = k:get():ToString()
-                local v_str = ""
-                if is_valid(lib) then
-                    pcall(function() v_str = lib:Conv_FOnlineSessionSettingBPToString(v:get()):ToString() end)
-                end
-                if key_name == "SessionTag" then
-                    info.session_tag = v_str
-                elseif key_name == "IsPrivate" then
-                    local ok_b, b = pcall(function() return v:get().Data.AsBool end)
-                    if ok_b and type(b) == "boolean" then
-                        info.is_private = b
-                    elseif v_str:lower():find("true", 1, true) then
-                        info.is_private = true
-                    elseif v_str:lower():find("false", 1, true) then
-                        info.is_private = false
+
+    local settings = nil
+    pcall(function() settings = val.Settings end)
+    if settings == nil then
+        info.state = "settings_missing"
+        return info
+    end
+
+    local lib = nil
+    local seen = 0
+
+    -- L26: convert only SessionTag/IsPrivate; all other settings are skipped so
+    -- the expensive Conv_FOnlineSessionSettingBPToString is not called 13x/refresh.
+    local function converted_string(setting_struct)
+        if setting_struct == nil then return nil end
+        if not is_valid(lib) then
+            lib = StaticFindObject("/Script/OnlineSubsystemBlueprints.Default__RedpointOSSv1BlueprintFunctionLibrary")
+        end
+        if not is_valid(lib) then return nil end
+        local s = nil
+        local ok = pcall(function() s = lib:Conv_FOnlineSessionSettingBPToString(setting_struct):ToString() end)
+        if ok and type(s) == "string" then return s end
+        return nil
+    end
+
+    local function ingest(key_name, setting_struct)
+        seen = seen + 1
+        if key_name == "SessionTag" then
+            -- H2: an empty/failed conversion is NOT a known tag.
+            local v_str = converted_string(setting_struct)
+            if type(v_str) == "string" and v_str ~= "" then
+                info.session_tag = v_str
+            end
+        elseif key_name == "IsPrivate" then
+            local is_b = nil
+            pcall(function()
+                local b = setting_struct.Data.AsBool
+                if type(b) == "boolean" then is_b = b end
+            end)
+            if is_b == nil then
+                local v_str = converted_string(setting_struct)
+                if type(v_str) == "string" then
+                    local low = v_str:lower()
+                    if low:find("true", 1, true) then
+                        is_b = true
+                    elseif low:find("false", 1, true) then
+                        is_b = false
                     end
                 end
+            end
+            if type(is_b) == "boolean" then info.is_private = is_b end
+        end
+    end
+
+    local ok_iter = pcall(function()
+        local has_foreach = false
+        pcall(function() has_foreach = (settings.ForEach ~= nil) end)
+        if has_foreach then
+            settings:ForEach(function(k, v)
+                local key_name = nil
+                pcall(function() key_name = k:get():ToString() end)
+                local struct = nil
+                pcall(function() struct = v:get() end)
+                if type(key_name) == "string" then
+                    ingest(key_name, struct)
+                else
+                    seen = seen + 1
+                end
             end)
-            info.settings_complete = true
+        elseif type(settings) == "table" then
+            -- REAL UE4SS v4.0.0 shape: plain Lua table (no :ForEach method).
+            for k, v in pairs(settings) do
+                local key_name = nil
+                pcall(function() key_name = k:get():ToString() end)
+                local struct = nil
+                pcall(function() struct = v:get() end)
+                if type(key_name) == "string" then
+                    ingest(key_name, struct)
+                else
+                    seen = seen + 1
+                end
+            end
+        else
+            error("settings_not_iterable")
         end
     end)
     if not ok_iter then
+        info.state = "settings_iter_failed"
         info.settings_complete = false
+        return info
     end
-    if type(info.session_tag) == "string" then
+    if seen == 0 then
+        info.state = "settings_empty"
+        info.settings_complete = false
+        return info
+    end
+    info.settings_complete = true
+    if type(info.session_tag) == "string" and info.session_tag ~= "" then
         info.supports_mods = not info.session_tag:find("SearchTag_37", 1, true)
     end
     return info
@@ -516,14 +961,29 @@ end
 -- Refreshes immediately on force, GameState address change, player-count change,
 -- phase/mode transitions, and expires within 2 ticks (~0.5 s) in lobby/transitions
 -- or 8 ticks (~2.0 s) during verified active rounds.
-local function read_session_info_cached(gs, force, phase, mode)
-    local cache = State.SessionCache
+local function read_session_info_cached(gs, force, phase, mode, has_auth, pc)
     local gs_addr = addr_hex(gs)
     local player_count = nil
     if is_valid(gs) and gs.PlayerArray then
         local ok_n, n = pcall(function() return gs.PlayerArray:GetArrayNum() end)
         if ok_n and type(n) == "number" then player_count = n end
     end
+    -- L26: clients have no authority, so the policy returns not_authority anyway;
+    -- never inspect (or convert) session settings on a client.
+    if not has_auth then
+        return {
+            state = "not_authority",
+            has_session = false,
+            settings_complete = nil,
+            player_count = player_count,
+            is_private = nil,
+            session_tag = nil,
+            supports_mods = nil,
+            net_mode = nil,
+        }
+    end
+
+    local cache = State.SessionCache
     local ttl = (phase == 2 and cache.info and cache.info.has_session and State.PolicyAllowed)
         and SESSION_CACHE_TICKS_ACTIVE
         or SESSION_CACHE_TICKS_LOBBY
@@ -531,14 +991,29 @@ local function read_session_info_cached(gs, force, phase, mode)
     local stale_players = (cache.players ~= player_count)
     local stale_phase = (cache.phase ~= phase) or (cache.mode ~= mode)
     if force or stale_time or stale_players or stale_phase or not gs_addr or cache.gs_addr ~= gs_addr then
-        cache.info = read_session_info(gs)
+        local fresh = read_session_info(gs, pc)
+        -- M3: track the session history for this world. An online session that was
+        -- ever seen means a later "no session" read is a transient gap, never
+        -- offline play; and the offline branch needs several consecutive absences.
+        if fresh.has_session then
+            State.SawSession = true
+            State.NoSessionStreak = 0
+        elseif fresh.state ~= "not_authority" then
+            State.NoSessionStreak = (State.NoSessionStreak or 0) + 1
+        end
+        cache.info = fresh
         cache.tick = State.SyncTick
         cache.players = player_count
         cache.gs_addr = gs_addr
         cache.phase = phase
         cache.mode = mode
     end
-    return cache.info
+    local info = cache.info
+    if type(info) == "table" then
+        info.saw_session = State.SawSession == true
+        info.no_session_streak = State.NoSessionStreak or 0
+    end
+    return info
 end
 
 local function load_variations_from_gs(gs)
@@ -569,6 +1044,10 @@ local function load_variations_from_gs(gs)
     ingest(gs.MiniSurvivors)
     if count > 0 then
         State.VariationsLoaded = true
+        -- L9: classes may have been cached earlier with class_size=nil (before the
+        -- variations array was populated); drop those stale entries once new class
+        -- sizes are actually indexed.
+        State.ClassMetaCache = {}
         dlog("Indexed " .. tostring(count) .. " body variations.")
     end
 end
@@ -594,7 +1073,9 @@ local function get_class_meta(cls)
             end
         end
         if is_valid(cdo) then
-            local cap = cdo.CapsuleComponent or cdo.BodyCapsule
+            -- M4: the game's dynamic size/crouch lives on BodyCapsule; the
+            -- standard ACharacter CapsuleComponent is only a fallback.
+            local cap = cdo.BodyCapsule or cdo.CapsuleComponent
             if is_valid(cap) then cdo_hh = cap.CapsuleHalfHeight end
         end
     end)
@@ -624,7 +1105,9 @@ local function resolve_pawn_size(pawn)
     local mesh_sx = nil
     local actor_sz = 1.0
     pcall(function()
-        local cap = pawn.CapsuleComponent or pawn.BodyCapsule
+        -- M4: prefer BodyCapsule (dynamic size/crouch source in this game) over the
+        -- standard ACharacter CapsuleComponent.
+        local cap = pawn.BodyCapsule or pawn.CapsuleComponent
         if is_valid(cap) then hh = cap.CapsuleHalfHeight end
     end)
     pcall(function()
@@ -727,7 +1210,9 @@ local function refresh_survivors(gs, force, phase)
                     if ps_hex and (not active_ps_read or active_ps[ps_hex]) then
                         local sz, cls_name = resolve_pawn_size(pawn)
                         if sz then
-                            local mult = SizeMath.resolve_multiplier(sz, Config, cls_name)
+                            -- M4: hysteresis keeps the previous multiplier for this
+                            -- player unless the new value moved by > 5%.
+                            local mult = apply_mult_hysteresis(ps_hex, SizeMath.resolve_multiplier(sz, Config, cls_name))
                             next_by_ps[ps_hex] = {
                                 ps = ps,
                                 size = sz,
@@ -748,7 +1233,7 @@ local function refresh_survivors(gs, force, phase)
                     if ok_p and is_valid(pawn) and is_survivor_pawn(pawn) then
                         local sz, cls_name = resolve_pawn_size(pawn)
                         if sz then
-                            local mult = SizeMath.resolve_multiplier(sz, Config, cls_name)
+                            local mult = apply_mult_hysteresis(ps_hex, SizeMath.resolve_multiplier(sz, Config, cls_name))
                             next_by_ps[ps_hex] = {
                                 ps = ps,
                                 size = sz,
@@ -774,6 +1259,16 @@ local function refresh_survivors(gs, force, phase)
     for ps_hex in pairs(State.FallbackCarry) do
         if not next_by_ps[ps_hex] then
             State.FallbackCarry[ps_hex] = nil
+        end
+    end
+    for ps_hex in pairs(State.FallbackMultByPS) do
+        if not next_by_ps[ps_hex] then
+            State.FallbackMultByPS[ps_hex] = nil
+        end
+    end
+    for ps_hex in pairs(State.MultMemory) do
+        if not next_by_ps[ps_hex] then
+            State.MultMemory[ps_hex] = nil
         end
     end
 end
@@ -805,6 +1300,27 @@ local function resolve_hunter_fn_and_props()
     return hu_hex, State.CachedPropHex.ps or "0", State.CachedPropHex.pts or "0"
 end
 
+-- M5: bounded retry/backoff instead of rewriting IPC files every tick forever.
+local function note_sync_failure(err)
+    State.Native.SyncFailCount = State.Native.SyncFailCount + 1
+    State.Native.LastSyncStatus = tostring(err or "unknown")
+    local idx = math.min(#ACK_BACKOFF_SCHEDULE, State.Native.SyncFailCount)
+    State.Native.AckBackoffUntil = State.SyncTick + ACK_BACKOFF_SCHEDULE[idx]
+    if not State.Native.SyncFailWarned then
+        State.Native.SyncFailWarned = true
+        log("WARNING: Native sync not acknowledged (" .. tostring(err) ..
+            "); retrying with bounded backoff (consecutive failures=" .. tostring(State.Native.SyncFailCount) .. ").")
+    end
+end
+
+local function note_sync_success()
+    State.Native.SyncFailCount = 0
+    State.Native.LastSyncStatus = "ok"
+    State.Native.AckBackoffUntil = 0
+    State.Native.SyncFailWarned = false
+    State.SyncErrorWarned = false
+end
+
 local function verify_native_sync(field_name, expected_val)
     local ok_ws = pcall(State.Native.WriteStats)
     if not ok_ws then
@@ -818,13 +1334,41 @@ local function verify_native_sync(field_name, expected_val)
     if seq <= State.Native.LastStatsSeq then
         return false, "stale_stats_seq"
     end
-    State.Native.LastStatsSeq = seq
 
-    if st.restart_required == "1" or st.abi_ok == "0" then
-        State.Native.RestartRequired = (st.restart_required == "1")
-        if State.Native.Disable then pcall(State.Native.Disable) end
-        handle_native_unavailable("runtime_abi:" .. tostring(st.abi_status or "error"))
-        return false, "abi_disarmed"
+    -- L28: a stats ack from another game instance is foreign/stale: ignore it
+    -- WITHOUT trusting or latching any of its health fields.
+    if not stats_identity_ok(st) then
+        log_once("foreign_stats_instance",
+            "WARNING: stats.txt instance_id does not match this game instance; ignoring foreign/stale native ack.")
+        return false, "foreign_stats_instance"
+    end
+
+    State.Native.LastStatsSeq = seq
+    State.Native.HealthKnown = true
+    absorb_native_stats(st, true)
+
+    -- M9: native rejected our IPC file as belonging to another instance.
+    if handle_foreign_instance_status(st) then
+        return false, "foreign_instance_config"
+    end
+
+    if st.restart_required == "1" or st.abi_ok == "0" or State.Native.RestartKind == "data" then
+        -- M6: a data-only latch is recoverable; an ABI latch is not.
+        st = refresh_after_data_reenable(st)
+        if State.Native.RestartKind == "data" then
+            -- Data-only latch that CmdReenable could not clear: fail closed
+            -- WITHOUT permanently latching (a restart is not necessarily needed).
+            State.FallbackDisabledReason = "native_data_latch"
+            log_once("native_data_latch",
+                "WARNING: Native data-only latch could not be reset (CmdReenable); scaling OFF (reason=native_data_latch).")
+            return false, "abi_disarmed_data"
+        end
+        if st.restart_required == "1" or st.abi_ok == "0" then
+            if State.Native.Disable then pcall(State.Native.Disable) end
+            State.Native.RestartRequired = true
+            handle_native_unavailable("runtime_abi:" .. tostring(st.abi_status or "error"))
+            return false, "abi_disarmed"
+        end
     end
 
     if st[field_name] ~= tostring(expected_val) then
@@ -842,6 +1386,40 @@ local function verify_native_sync(field_name, expected_val)
     return true, nil
 end
 
+-- H1: consecutive native IPC write failures must not fail open. If we cannot
+-- write "enabled=0" while the native side was last armed with 1, latch a safe
+-- state via CmdDisable after NATIVE_WRITE_FAIL_DISARM_COUNT failures.
+local function note_native_write_result(ok, enabled_flag)
+    if ok then
+        State.Native.WriteFailStreak = 0
+        return true
+    end
+    State.Native.WriteFailStreak = State.Native.WriteFailStreak + 1
+    if enabled_flag == 0
+        and State.Native.LastPushedEnabled == 1
+        and State.Native.WriteFailStreak >= NATIVE_WRITE_FAIL_DISARM_COUNT
+        and not State.Native.WriteFailDisarmed then
+        State.Native.WriteFailDisarmed = true
+        State.FallbackDisabledReason = "native_config_write_failed"
+        State.Native.RestartRequired = true
+        State.Native.AbiOk = false
+        State.Native.AbiStatus = "native_config_write_failed"
+        if State.Native.Disable then pcall(State.Native.Disable) end
+        State.Native.Loaded = false
+        log("ERROR: Native IPC write failed " .. tostring(State.Native.WriteFailStreak) ..
+            " times in a row while disabling scaling; called CmdDisable to latch a safe state (reason=native_config_write_failed).")
+    end
+    return false
+end
+
+-- M9: include instance_id=<hex> in every IPC payload (checksummed like all lines).
+local function append_instance_id_line(lines)
+    local id = State.Native.InstanceId
+    if type(id) == "string" and id ~= "" then
+        table.insert(lines, "instance_id=" .. id)
+    end
+end
+
 local function push_native_config(enabled_flag)
     if not State.Native.Loaded then return end
     local hu_hex, ps_hex, pts_hex = resolve_hunter_fn_and_props()
@@ -850,6 +1428,8 @@ local function push_native_config(enabled_flag)
 
     local sig = table.concat({ hu_hex, ps_hex, pts_hex, tostring(enabled_flag), rounding, tostring(min_pts) }, "|")
     if sig == State.LastConfigSig then return end
+    -- M5: bounded backoff between ack retries (shared by config/multipliers sync).
+    if State.SyncTick < (State.Native.AckBackoffUntil or 0) then return end
 
     local cand_gen = State.Native.ConfigGen + 1
     local lines = {
@@ -861,26 +1441,29 @@ local function push_native_config(enabled_flag)
         "rounding=" .. rounding,
         string.format("min_points=%d", min_pts),
     }
+    -- M9: checksum covers ALL lines including instance_id (same behaviour as before).
+    append_instance_id_line(lines)
     table.insert(lines, "checksum=" .. SizeMath.fnv1a_32_lines(lines))
     local payload = table.concat(lines, "\n") .. "\n"
 
-    if not write_text_file(MOD_ROOT .. "\\runtime\\config.cfg", payload) then
+    if not note_native_write_result(write_text_file(MOD_ROOT .. "\\runtime\\config.cfg", payload), enabled_flag) then
         return
     end
     local ok_cmd = pcall(State.Native.Configure)
     if not ok_cmd then
         log("WARNING: Native CmdConfigure threw an error.")
+        note_sync_failure("configure_error")
         return
     end
     local ok_ack, ack_err = verify_native_sync("config_gen", cand_gen)
     if ok_ack then
         State.Native.ConfigGen = cand_gen
         State.LastConfigSig = sig
-        State.SyncErrorWarned = false
+        State.Native.LastPushedEnabled = enabled_flag
+        note_sync_success()
         dlog("Pushed native config: " .. sig)
-    elseif not State.SyncErrorWarned then
-        State.SyncErrorWarned = true
-        log("WARNING: Native config sync rejected (" .. tostring(ack_err) .. "); retaining previous signature for retry.")
+    else
+        note_sync_failure(ack_err)
     end
 end
 
@@ -902,8 +1485,11 @@ local function push_native_multipliers(enabled_flag)
             table.insert(payload_lines, string.format("ps=%s|%.4f|%.4f|%s", ps_hex, info.mult, info.size, info.label))
         end
     end
+    -- M9: instance_id is part of the signed body (constant for this process).
+    append_instance_id_line(payload_lines)
     local sig_body = table.concat(payload_lines, "\n") .. "\n"
     if sig_body == State.LastMultSig then return end
+    if State.SyncTick < (State.Native.AckBackoffUntil or 0) then return end
 
     local cand_gen = State.Native.MultGen + 1
     local full_lines = { "mult_gen=" .. tostring(cand_gen) }
@@ -913,22 +1499,23 @@ local function push_native_multipliers(enabled_flag)
     table.insert(full_lines, "checksum=" .. SizeMath.fnv1a_32_lines(full_lines))
     local body = table.concat(full_lines, "\n") .. "\n"
 
-    if not write_text_file(MOD_ROOT .. "\\runtime\\multipliers.cfg", body) then
+    if not note_native_write_result(write_text_file(MOD_ROOT .. "\\runtime\\multipliers.cfg", body), enabled_flag) then
         return
     end
     local ok_cmd = pcall(State.Native.SyncMultipliers)
     if not ok_cmd then
         log("WARNING: Native CmdSyncMultipliers threw an error.")
+        note_sync_failure("sync_multipliers_error")
         return
     end
     local ok_ack, ack_err = verify_native_sync("mult_gen", cand_gen)
     if ok_ack then
         State.Native.MultGen = cand_gen
         State.LastMultSig = sig_body
-        State.SyncErrorWarned = false
-    elseif not State.SyncErrorWarned then
-        State.SyncErrorWarned = true
-        log("WARNING: Native multiplier sync rejected (" .. tostring(ack_err) .. "); retaining previous signature for retry.")
+        State.Native.LastPushedEnabled = enabled_flag
+        note_sync_success()
+    else
+        note_sync_failure(ack_err)
     end
 end
 
@@ -1010,7 +1597,9 @@ local function update_hud(gs, pc, world, phase, mode_valid, allowed, active)
         return
     end
 
-    local should_show = (phase == 1 or phase == 2 or phase == 3)
+    -- L30: show the badge in the lobby (phase 0) and in general whenever the
+    -- GameState exists / we have authority, so users can see WHY scaling is off.
+    local should_show = is_valid(gs) and is_valid(pc) and is_valid(world)
     if not should_show then
         if is_valid(State.Hud.Widget) then
             pcall(function() State.Hud.Widget:SetVisibility(VIS_HIDDEN) end)
@@ -1031,7 +1620,14 @@ local function update_hud(gs, pc, world, phase, mode_valid, allowed, active)
     local count = 0
     for _ in pairs(State.LastSizeByPS) do count = count + 1 end
 
-    if not allowed then
+    -- M15: never display ACTIVE while the native hook is disarmed/known-bad.
+    local native_bad = (not State.DegradedMode)
+        and (State.Native.RestartRequired or (State.Native.HealthKnown and State.Native.AbiOk == false))
+
+    if native_bad then
+        text_str = "SizeScore: OFF (native_disarmed)"
+        col = { R = 0.88, G = 0.42, B = 0.42, A = 1.0 }
+    elseif not allowed then
         text_str = string.format("SizeScore: OFF (%s)", tostring(State.PolicyReason))
         col = { R = 0.88, G = 0.42, B = 0.42, A = 1.0 }
     elseif State.DegradedMode then
@@ -1040,6 +1636,10 @@ local function update_hud(gs, pc, world, phase, mode_valid, allowed, active)
     elseif not mode_valid then
         text_str = "SizeScore: IDLE (Mode N/A)"
         col = { R = 0.70, G = 0.74, B = 0.80, A = 1.0 }
+    elseif phase == 0 or phase == -1 then
+        -- L30: lobby / neutral phase indicator.
+        text_str = "SizeScore: READY (lobby)"
+        col = { R = 0.55, G = 0.82, B = 1.0, A = 1.0 }
     elseif phase == 1 then
         if is_valid(my_pawn) and is_survivor_pawn(my_pawn) and info then
             text_str = string.format("Size x%.2g  |  Ready (x%.2g)", info.size, info.mult)
@@ -1096,9 +1696,15 @@ local function sync_state(force)
     local gs = get_game_state()
     if not is_valid(gs) then
         State.SessionCache.info = nil
+        State.SawSession = false
+        State.NoSessionStreak = 0
         State.LastSizeByPS = {}
         State.FallbackCarry = {}
+        State.FallbackMultByPS = {}
+        State.MultMemory = {}
         State.LastRosterSig = ""
+        State.PolicyAllowed = false
+        State.PolicyReason = "no_game_state"
         if not is_valid(world) and State.LastWorldAddr ~= nil then
             destroy_hud()
             State.LastWorldAddr = nil
@@ -1111,6 +1717,10 @@ local function sync_state(force)
             push_native_multipliers(0)
         end
         update_hud(nil, pc, world, -1, false, false, false)
+        -- M16: still expose the disabled state when no GameState exists.
+        if force or (State.SyncTick - State.Status.LastWriteTick) >= STATUS_WRITE_INTERVAL_TICKS then
+            write_status_file(-1, -1, 0, false, false, "no_game_state")
+        end
         return
     end
 
@@ -1118,8 +1728,13 @@ local function sync_state(force)
     if w_addr and w_addr ~= State.LastWorldAddr then
         destroy_hud()
         State.LastWorldAddr = w_addr
+        -- M3: a new world means a fresh session history.
+        State.SawSession = false
+        State.NoSessionStreak = 0
         State.RoundToken = State.RoundToken + 1
         State.FallbackCarry = {}
+        State.FallbackMultByPS = {}
+        State.MultMemory = {}
         State.LastSizeByPS = {}
         State.LastRosterSig = ""
         State.VariationsLoaded = false
@@ -1133,23 +1748,35 @@ local function sync_state(force)
         load_variations_from_gs(gs)
     end
 
-    local phase = -1
-    local mode = -1
-    pcall(function() phase = gs.MainGamePhase end)
-    pcall(function() mode = gs.GameMode end)
+    local phase, mode = read_phase_and_mode(gs)
 
     if State.Native.Loaded and (force or (phase == 2 and (State.SyncTick - State.LastAbiPollTick) >= NATIVE_ABI_POLL_TICKS)) then
         State.LastAbiPollTick = State.SyncTick
         local ok_ws = pcall(State.Native.WriteStats)
         if ok_ws then
             local st = read_native_stats_status()
-            if st then
-                State.Native.LastStatsSeq = tonumber(st.stats_seq) or State.Native.LastStatsSeq
-                if st.abi_ok == "0" or st.restart_required == "1" then
-                    if State.Native.Disable then pcall(State.Native.Disable) end
-                    State.Native.RestartRequired = true
-                    handle_native_unavailable("runtime_abi:" .. tostring(st.abi_status or "error"))
+            if st and stats_identity_ok(st) then
+                State.Native.HealthKnown = true
+                absorb_native_stats(st, true)
+                -- M9: foreign config instance => OFF without latching.
+                handle_foreign_instance_status(st)
+                if st.restart_required == "1" or st.abi_ok == "0" or State.Native.RestartKind == "data" then
+                    st = refresh_after_data_reenable(st)
+                    if State.Native.RestartKind == "data" then
+                        -- M6: recoverable latch that CmdReenable could not clear.
+                        State.FallbackDisabledReason = "native_data_latch"
+                        log_once("native_data_latch",
+                            "WARNING: Native data-only latch could not be reset (CmdReenable); scaling OFF (reason=native_data_latch).")
+                    elseif st.restart_required == "1" or st.abi_ok == "0" then
+                        if State.Native.Disable then pcall(State.Native.Disable) end
+                        State.Native.RestartRequired = true
+                        handle_native_unavailable("runtime_abi:" .. tostring(st.abi_status or "error"))
+                    end
                 end
+            elseif st then
+                -- L28: foreign/stale stats file: ignore it (no latch), log throttled.
+                log_once("foreign_stats_instance",
+                    "WARNING: stats.txt instance_id does not match this game instance; ignoring foreign/stale native health snapshot.")
             end
         end
     end
@@ -1157,14 +1784,17 @@ local function sync_state(force)
     local phase_changed = (phase ~= State.LastMainPhase)
     local mode_changed = (mode ~= State.LastGameMode)
     if phase == 2 and State.LastMainPhase ~= 2 then
+        -- Round start: reset carry and multiplier hysteresis memory.
         State.RoundToken = State.RoundToken + 1
         State.FallbackCarry = {}
+        State.FallbackMultByPS = {}
+        State.MultMemory = {}
     end
     State.LastMainPhase = phase
     State.LastGameMode = mode
 
     local has_auth = check_has_authority(gs)
-    local session_info = read_session_info_cached(gs, force or phase_changed or mode_changed, phase, mode)
+    local session_info = read_session_info_cached(gs, force or phase_changed or mode_changed, phase, mode, has_auth, pc)
     local runtime_cfg = {}
     for k, v in pairs(Config) do runtime_cfg[k] = v end
     runtime_cfg.enabled = (Config.enabled ~= false) and State.RuntimeEnabled
@@ -1189,14 +1819,46 @@ local function sync_state(force)
 
     push_native_config(enabled_flag)
     push_native_multipliers(enabled_flag)
-    if State.FallbackDisabledReason and allowed then
+    -- H1/M9: a native-side fail-closed reason (write-failure disarm, foreign
+    -- instance, internal error) always wins over the policy reason for the
+    -- HUD/status display, because the native side may still be armed otherwise.
+    if State.FallbackDisabledReason then
         allowed = false
         reason = State.FallbackDisabledReason
         active = false
         State.PolicyAllowed = false
         State.PolicyReason = reason
     end
+
+    -- M10: native hook armed + active, but never matched the target UFunction.
+    local native_armed = State.Native.Loaded and State.Native.AbiOk and not State.Native.RestartRequired
+    if active and native_armed then
+        if (State.Native.TargetMatches or 0) <= 0 then
+            if State.HookNeverMatchedSince == nil then
+                State.HookNeverMatchedSince = State.SyncTick
+            elseif not State.HookNeverMatchedWarned
+                and (State.SyncTick - State.HookNeverMatchedSince) >= HOOK_NEVER_MATCHED_TICKS then
+                State.HookNeverMatchedWarned = true
+                State.HookNeverMatched = true
+                log("WARNING: hook_never_matched: native hook has been armed and active for " ..
+                    tostring(math.floor(HOOK_NEVER_MATCHED_TICKS / 4)) ..
+                    "s but matched no target call (target_matches=0).")
+            end
+        else
+            State.HookNeverMatchedSince = nil
+            State.HookNeverMatched = false
+        end
+    else
+        State.HookNeverMatchedSince = nil
+        State.HookNeverMatched = false
+    end
+
     update_hud(gs, pc, world, phase, mode_valid, allowed, active)
+
+    -- M16: runtime\status.txt at most every ~2 s, and on forced sync.
+    if force or (State.SyncTick - State.Status.LastWriteTick) >= STATUS_WRITE_INTERVAL_TICKS then
+        write_status_file(phase, mode, session_info and session_info.player_count or -1, allowed, active, reason)
+    end
 end
 
 local function can_attempt_hook(id)
@@ -1250,7 +1912,16 @@ local function register_degraded_post_hook()
         if not State.DegradedMode or Config.allow_degraded_fallback ~= true or not State.RuntimeEnabled then return end
         local gs = get_game_state()
         if not gs or not check_has_authority(gs) or not State.PolicyAllowed then return end
-        if gs.MainGamePhase ~= 2 then return end
+        local phase, mode = read_phase_and_mode(gs)
+        -- M2: apply the SAME mode validity as the native path. Chain Tag (mode==2)
+        -- is deliberately excluded there, so the degraded fallback must not scale
+        -- in it either.
+        local mode_valid = (mode == 0 or mode == 1 or mode == 3 or mode == 4)
+        if phase ~= 2 or not mode_valid then return end
+        -- M2: also require native health (no latched/disarmed native side), and the
+        -- global fail-closed reason (e.g. H1 write failure / foreign instance).
+        if State.Native.RestartRequired or State.Native.AbiOk then return end
+        if State.FallbackDisabledReason then return end
 
         local ps_arr = PlayerStates:get()
         local pt_arr = Points:get()
@@ -1264,7 +1935,15 @@ local function register_degraded_post_hook()
             local ps_hex = addr_hex(ps)
             local info = ps_hex and State.LastSizeByPS[ps_hex] or nil
             if ps_hex and info and type(base_pts) == "number" and base_pts > 0 then
-                local carry = State.FallbackCarry[ps_hex] or 0.0
+                -- L10: mirror the native behaviour (SizeScoreHook.cpp): reset the
+                -- carry when this player's multiplier changes, otherwise the sum of
+                -- scaled points drifts by one point after a resize/class change.
+                local prev_mult = State.FallbackMultByPS[ps_hex]
+                local carry = 0.0
+                if type(prev_mult) == "number" and math.abs(prev_mult - info.mult) < 1e-9 then
+                    carry = State.FallbackCarry[ps_hex] or 0.0
+                end
+                State.FallbackMultByPS[ps_hex] = info.mult
                 local scaled, nc = SizeMath.scale_points(base_pts, info.mult, carry, Config.rounding, Config.min_points)
                 State.FallbackCarry[ps_hex] = nc
                 local delta = scaled - base_pts
@@ -1412,6 +2091,9 @@ local function register_controls()
             elseif sub == "reload" then
                 ExecuteInGameThread(function()
                     load_config()
+                    -- L11: recreate the HUD so changed hud_offset_x/y apply at once
+                    -- (the widget used to keep the offsets from its creation time).
+                    destroy_hud()
                     rebind_hotkey()
                     if not State.Native.Loaded then
                         if State.Native.RestartRequired then
@@ -1428,6 +2110,8 @@ local function register_controls()
                 ExecuteInGameThread(function()
                     State.RoundToken = State.RoundToken + 1
                     State.FallbackCarry = {}
+                    State.FallbackMultByPS = {}
+                    State.MultMemory = {}
                     if State.Native.Loaded then pcall(State.Native.ResetStats) end
                     sync_state(true)
                     reply("SizeScoreMod round stats/carries reset.")
@@ -1437,12 +2121,23 @@ local function register_controls()
                 ExecuteInGameThread(function()
                     sync_state(true)
                     if State.Native.Loaded then pcall(State.Native.WriteStats) end
-                    local mode_lbl = State.DegradedMode and "degraded-posthook"
-                        or (State.Native.Loaded and "native-prehook" or "disabled-no-native")
-                    reply(string.format("mode=%s allowed=%s (%s) round=%d restart_required=%s",
+                    local mode_lbl = current_mode_label()
+                    reply(string.format("mode=%s allowed=%s (%s) round=%d restart_required=%s restart_kind=%s",
                         mode_lbl, tostring(State.PolicyAllowed), tostring(State.PolicyReason),
-                        State.RoundToken, tostring(State.Native.RestartRequired)))
-                    for ps_hex, info in pairs(State.LastSizeByPS) do
+                        State.RoundToken, tostring(State.Native.RestartRequired),
+                        tostring(normalize_restart_kind(State.Native.RestartKind))))
+                    reply(string.format("native: warn_count=%d last_warn_status=%s target_matches=%d target_skips=%d param_sizes=%s sync_fail_count=%d last_sync_status=%s",
+                        State.Native.WarnCount or 0, tostring(State.Native.LastWarnStatus or ""),
+                        State.Native.TargetMatches or 0, State.Native.TargetSkips or 0,
+                        tostring(State.Native.ParamSizes or ""),
+                        State.Native.SyncFailCount or 0, tostring(State.Native.LastSyncStatus or "")))
+                    for _, ps_hex in ipairs((function()
+                        local keys = {}
+                        for k in pairs(State.LastSizeByPS) do keys[#keys + 1] = k end
+                        table.sort(keys)
+                        return keys
+                    end)()) do
+                        local info = State.LastSizeByPS[ps_hex]
                         reply(string.format("  ps=%s name=%s size=%.2f mult=%.2f", ps_hex, info.label, info.size, info.mult))
                     end
                     local sf = io.open(MOD_ROOT .. "\\runtime\\stats.txt", "r")
@@ -1460,11 +2155,53 @@ local function register_controls()
     end
 end
 
-local function refresh_loop()
-    ExecuteInGameThread(function()
-        install_lifecycle_hooks()
-        sync_state(false)
+-- H3: the refresh loop must never die. Each tick is pcall-protected, errors are
+-- logged once per unique message, and SyncQueued prevents a long GameThread stall
+-- from accumulating queued callbacks (one tick in flight at a time).
+local function run_refresh_tick()
+    if State.SyncQueued then return end
+    State.SyncQueued = true
+    local ok_enqueue = pcall(ExecuteInGameThread, function()
+        State.SyncQueued = false
+        local ok_hooks, hooks_err = pcall(install_lifecycle_hooks)
+        if not ok_hooks then
+            State.LoopErrorCount = State.LoopErrorCount + 1
+            log_once("hook_error:" .. tostring(hooks_err),
+                "ERROR: install_lifecycle_hooks failed (logged once): " .. tostring(hooks_err))
+        end
+        local ok_sync, sync_err = pcall(sync_state, false)
+        if not ok_sync then
+            State.LoopErrorCount = State.LoopErrorCount + 1
+            log_once("sync_error:" .. tostring(sync_err),
+                "ERROR: sync_state failed (logged once): " .. tostring(sync_err))
+            -- Fail closed after repeated internal failures: if policy cannot be
+            -- evaluated the native side must not keep scaling.
+            if State.LoopErrorCount >= 3 and not State.FallbackDisabledReason then
+                State.FallbackDisabledReason = "internal_error"
+                log("ERROR: refresh loop failed " .. tostring(State.LoopErrorCount) ..
+                    " times in a row; scaling disabled (reason=internal_error).")
+                if State.Native.Loaded and State.Native.Disable then
+                    pcall(State.Native.Disable)
+                    State.Native.RestartRequired = true
+                    State.Native.AbiOk = false
+                    State.Native.Loaded = false
+                end
+            end
+        else
+            State.LoopErrorCount = 0
+        end
+        State.SyncQueued = false
     end)
+    if not ok_enqueue then
+        State.SyncQueued = false
+        State.LoopErrorCount = State.LoopErrorCount + 1
+        log_once("enqueue_error:" .. tostring(ok_enqueue),
+            "ERROR: ExecuteInGameThread failed in refresh loop: " .. tostring(ok_enqueue))
+    end
+end
+
+local function refresh_loop()
+    run_refresh_tick()
     ExecuteWithDelay(250, refresh_loop)
 end
 

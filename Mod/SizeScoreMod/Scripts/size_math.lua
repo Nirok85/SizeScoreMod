@@ -286,18 +286,50 @@ function M.validate_and_normalize_config(raw_cfg, fallback)
         warn(string.format("invalid size_overrides (expected table, got %s); using {}", type(raw_cfg.size_overrides)))
     else
         for k, v in pairs(raw_cfg.size_overrides) do
-            local key_ok = false
-            local norm_k = k
-            if type(k) == "string" and k ~= "" then
-                key_ok = true
-            elseif is_finite_number(k) and k > 0 then
-                norm_k = M.normalize_size_key(k)
-                key_ok = norm_k ~= nil
+            local norm_k = nil
+            local reject_reason = nil
+            if is_finite_number(k) then
+                -- Numeric Lua key: always canonicalized to the normalized size key.
+                if k > 0 then
+                    norm_k = M.normalize_size_key(k)
+                end
+                if norm_k == nil then reject_reason = "not a positive size" end
+            elseif type(k) == "string" then
+                if k == "" then
+                    reject_reason = "empty key"
+                elseif k:find("[%c|=]") then
+                    -- L12: control/pipe characters break the line IPC and can never
+                    -- appear in a class name or in a canonical size key.
+                    reject_reason = "contains control/IPC characters, can never match a size or class name"
+                elseif k:match("^%s*$") then
+                    reject_reason = "whitespace-only key"
+                elseif tonumber(k) ~= nil then
+                    -- L12: numeric-looking string keys (e.g. "1.50") never equal a
+                    -- canonical size key ("1.5") nor a class substring; normalize them
+                    -- with a warning instead of silently accepting a dead entry.
+                    local num = tonumber(k)
+                    if is_finite_number(num) and num > 0 then
+                        norm_k = M.normalize_size_key(num)
+                    end
+                    if norm_k == nil then
+                        reject_reason = "numeric-looking key is not a positive size"
+                    elseif norm_k ~= k then
+                        warn(string.format("numeric-looking size_overrides key '%s' normalized to '%s'", k, norm_k))
+                    end
+                else
+                    norm_k = k
+                end
+            else
+                reject_reason = "unsupported key type"
             end
-            if not key_ok then
-                warn(string.format("ignoring invalid size_overrides key '%s'", tostring(k)))
+
+            if norm_k == nil then
+                warn(string.format("ignoring size_overrides key '%s' (%s)", tostring(k), tostring(reject_reason or "invalid")))
             elseif not is_finite_number(v) or v <= 0 or v > 100.0 then
                 warn(string.format("ignoring invalid size_overrides[%s] value '%s'", tostring(k), tostring(v)))
+            elseif clean_ovr[norm_k] ~= nil and clean_ovr[norm_k] ~= v then
+                warn(string.format("size_overrides key '%s' collides with an earlier key after normalization; keeping %s",
+                    tostring(norm_k), tostring(clean_ovr[norm_k])))
             else
                 clean_ovr[norm_k] = v
             end
@@ -353,9 +385,6 @@ function M.resolve_multiplier(size_val, cfg, class_name)
             local key = M.normalize_size_key(size_val)
             if key and is_finite_number(overrides[key]) and overrides[key] > 0 then
                 mult = overrides[key]
-            end
-            if not mult and is_finite_number(overrides[size_val]) and overrides[size_val] > 0 then
-                mult = overrides[size_val]
             end
         end
     end
@@ -414,6 +443,18 @@ function M.scale_points(base_points, multiplier, carry, rounding, min_points)
     return scaled, new_carry
 end
 
+--- Session inspection states that must always fail closed.
+--- C1: the single legacy `session_inspect_failed` reason is split into these
+--- precise states so the log/HUD/status file tells the user exactly what failed.
+M.SESSION_FAILURE_STATES = {
+    no_subsystem = true,
+    get_value_failed = true,
+    settings_missing = true,
+    settings_empty = true,
+    settings_iter_failed = true,
+    read_error = true,
+}
+
 --- Evaluate whether scaling should be enabled given authority, session settings, and config.
 --- Fail-closed whenever online/multiplayer session settings cannot be verified.
 function M.evaluate_session_policy(session_info, has_authority, cfg)
@@ -428,20 +469,56 @@ function M.evaluate_session_policy(session_info, has_authority, cfg)
         return false, "session_inspect_failed"
     end
 
-    if session_info.state == "no_subsystem" or session_info.state == "read_error" or session_info.settings_complete == false then
-        return false, "session_inspect_failed"
+    -- C1: report the precise inspection failure instead of a single generic reason.
+    if M.SESSION_FAILURE_STATES[session_info.state] then
+        return false, session_info.state
+    end
+    if session_info.state == "active" and session_info.settings_complete == false then
+        return false, "settings_iter_failed"
     end
 
     if not session_info.has_session then
         if type(session_info.player_count) ~= "number" then
             return false, "player_count_unknown"
         end
+        local lan_opt_in = (cfg.allow_lan_without_session == true)
         if session_info.player_count > 1 then
-            if cfg.allow_lan_without_session ~= true then
+            if not lan_opt_in then
                 return false, "unverified_multiplayer_session"
             end
             return true, "lan_unverified_allowed"
         end
+
+        -- M3: "no session object" is NOT proof of offline play. The session object
+        -- is momentarily nil while an online lobby is created/joined, so the old
+        -- code could fail open for a couple of lobby-cache ticks.
+        -- Rules (fail-closed by default):
+        --   * numeric net mode: only NM_Standalone (0) counts as offline;
+        --   * net mode unknown (this game does not expose it to Lua): require that
+        --     an online session was NEVER observed in this world AND that "no
+        --     session" was seen on >= 3 consecutive refreshes, so a transient gap
+        --     during lobby creation cannot enable scaling.
+        local net_mode = session_info.net_mode
+        if type(net_mode) == "number" then
+            if net_mode ~= 0 then
+                if not lan_opt_in then
+                    return false, "unverified_multiplayer_session"
+                end
+                return true, "lan_unverified_allowed"
+            end
+        else
+            if session_info.saw_session == true then
+                return false, "unverified_multiplayer_session"
+            end
+            local streak = tonumber(session_info.no_session_streak) or 0
+            if streak < 3 then
+                return false, "session_unverified_offline"
+            end
+            if lan_opt_in then
+                return true, "lan_unverified_allowed"
+            end
+        end
+
         if cfg.allow_offline_solo == false then
             return false, "offline_solo_disallowed"
         end
@@ -461,7 +538,9 @@ function M.evaluate_session_policy(session_info, has_authority, cfg)
         if session_info.supports_mods == false then
             return false, "lobby_no_mods"
         end
-        if type(session_info.session_tag) ~= "string" then
+        -- H2: an empty tag is NOT a known tag (a failed conversion used to produce
+        -- "" which then counted as "mods supported" - a fail-open).
+        if type(session_info.session_tag) ~= "string" or session_info.session_tag == "" then
             return false, "session_tag_unknown_blocked"
         end
         if session_info.session_tag:find("SearchTag_37", 1, true) then
