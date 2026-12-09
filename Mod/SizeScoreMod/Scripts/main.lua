@@ -27,6 +27,20 @@ local function dlog(msg)
     end
 end
 
+-- Crash trail (diagnostics): keep the previous session's last stage marker. UE4SS truncates
+-- UE4SS.log on every launch, so after a hard crash the mod's own trail is the only evidence
+-- of where the crashed process was. Preserved as runtime\trail.prev.txt on the next start.
+pcall(function()
+    local cur = MOD_ROOT .. "\\runtime\\trail.txt"
+    local prev = MOD_ROOT .. "\\runtime\\trail.prev.txt"
+    local f = io.open(cur, "rb")
+    if f then
+        f:close()
+        os.remove(prev)
+        os.rename(cur, prev)
+    end
+end)
+
 --- Shallow/recursive merge: values from `src` override `dst`.
 local function merge_config(dst, src)
     if type(src) ~= "table" then return dst end
@@ -213,6 +227,18 @@ local State = {
     MultMemory = {},         -- M4: last applied multiplier per player (jitter hysteresis)
     RoundToken = 1,
     LastWorldAddr = nil,
+    -- Body-change hardening: after the roster (PlayerState/pawn addresses) moves, the old
+    -- pawn may be mid-destroy and a replicated pawn may be assembled in pieces. Never touch
+    -- pawn properties during a short settle window; the game respawns the pawn on body select.
+    RosterSettleUntil = 0,
+    PendingRosterScan = false,
+    -- Multi-instance / client safety: non-authority clients must never write the shared
+    -- runtime IPC files, otherwise a second game instance would overwrite the host's config.
+    HasAuthority = false,
+    -- Crash trail: stage markers preserved across a process crash (runtime\trail.prev.txt).
+    TrailStage = "init",
+    TrailLastStage = "",
+    TrailLastWriteTick = -100,
     LastMainPhase = -1,
     LastGameMode = -1,
     LastConfigSig = "",
@@ -595,6 +621,32 @@ local function write_status_file(phase, mode, players, allowed, active, reason)
     add("hook_never_matched", State.HookNeverMatched and "1" or "0")
     State.Status.LastWriteTick = State.SyncTick
     write_text_file(MOD_ROOT .. "\\runtime\\status.txt", table.concat(lines, "\n") .. "\n")
+end
+
+-- Crash trail writer: a tiny file rewritten on stage changes and every few ticks, so after a
+-- crash the next launch can tell which stage the previous process was executing.
+local TRAIL_WRITE_INTERVAL_TICKS = 4
+local function write_trail(force)
+    if not force
+        and State.TrailStage == State.TrailLastStage
+        and (State.SyncTick - (State.TrailLastWriteTick or -100)) < TRAIL_WRITE_INTERVAL_TICKS then
+        return
+    end
+    State.TrailLastWriteTick = State.SyncTick
+    State.TrailLastStage = State.TrailStage
+    local players = 0
+    for _ in pairs(State.LastSizeByPS) do players = players + 1 end
+    local lines = {
+        "instance_id=" .. tostring(State.Native.InstanceId or ""),
+        "tick=" .. tostring(State.SyncTick),
+        "stage=" .. tostring(State.TrailStage),
+        "phase=" .. tostring(State.LastMainPhase),
+        "players=" .. tostring(players),
+        "policy=" .. tostring(State.PolicyReason),
+        "native=" .. tostring(State.Native.Loaded and "1" or "0"),
+        "restart_kind=" .. tostring(State.Native.RestartKind or "none"),
+    }
+    write_text_file(MOD_ROOT .. "\\runtime\\trail.txt", table.concat(lines, "\n") .. "\n")
 end
 
 -- Load native pre-hook companion DLL
@@ -1150,10 +1202,42 @@ local function is_survivor_pawn(pawn)
     return fname:find("Survivor", 1, true) ~= nil or fname:find("Cube_", 1, true) ~= nil
 end
 
-local function refresh_survivors(gs, force, phase)
+local function refresh_survivors(gs, force, phase, has_auth, pc)
     local active_ps = {}
     local active_ps_read = false
     local roster_parts = {}
+
+    -- Clients only ever read their own pawn. Remote pawns are replicated asynchronously
+    -- (destroyed/recreated on body changes), and touching a half-replicated pawn from Lua
+    -- is exactly the class of stale-object access that makes UE4SS crash. The HUD on a
+    -- client only needs the local player's size, so nothing else is required.
+    if has_auth ~= true then
+        local next_client = {}
+        local my_ps = nil
+        local my_pawn = nil
+        if is_valid(pc) then
+            pcall(function() my_ps = pc.PlayerState end)
+            pcall(function() my_pawn = pc.Pawn end)
+        end
+        local ps_hex = addr_hex(my_ps)
+        if ps_hex and is_valid(my_pawn) then
+            local sz, cls_name = resolve_pawn_size(my_pawn)
+            if sz then
+                next_client[ps_hex] = {
+                    ps = my_ps,
+                    size = sz,
+                    mult = apply_mult_hysteresis(ps_hex, SizeMath.resolve_multiplier(sz, Config, cls_name)),
+                    class_name = cls_name,
+                    label = get_player_label(my_ps, cls_name),
+                }
+            end
+        end
+        State.LastSizeByPS = next_client
+        for ps_hex in pairs(State.FallbackCarry) do
+            if not next_client[ps_hex] then State.FallbackCarry[ps_hex] = nil end
+        end
+        return
+    end
 
     if is_valid(gs) and gs.PlayerArray then
         local ok_arr = pcall(function()
@@ -1168,12 +1252,10 @@ local function refresh_survivors(gs, force, phase)
                     local pawn = nil
                     pcall(function() pawn = ps.PawnPrivate end)
                     local pawn_hex = addr_hex(pawn) or "0"
-                    local cls_hex = "0"
-                    if pawn_hex ~= "0" then
-                        local ok_c, cls = pcall(function() return pawn:GetClass() end)
-                        if ok_c and is_valid(cls) then cls_hex = addr_hex(cls) or "0" end
-                    end
-                    table.insert(roster_parts, ps_hex .. ":" .. pawn_hex .. ":" .. cls_hex)
+                    -- No pawn:GetClass() here: the roster signature must be cheap and must
+                    -- not touch a pawn that may be mid-respawn. The pawn address alone
+                    -- already changes when the body is re-selected.
+                    table.insert(roster_parts, ps_hex .. ":" .. pawn_hex)
                 end
             end
         end)
@@ -1422,6 +1504,9 @@ end
 
 local function push_native_config(enabled_flag)
     if not State.Native.Loaded then return end
+    -- Multi-instance safety: only the authority instance owns the shared runtime config, so a
+    -- second game instance on the same PC cannot overwrite the host's hu_fn/props or instance_id.
+    if State.HasAuthority ~= true then return end
     local hu_hex, ps_hex, pts_hex = resolve_hunter_fn_and_props()
     local rounding = tostring(Config.rounding or "carry")
     local min_pts = tonumber(Config.min_points) or 0
@@ -1469,6 +1554,8 @@ end
 
 local function push_native_multipliers(enabled_flag)
     if not State.Native.Loaded then return end
+    -- Multi-instance safety: only the authority instance owns runtime\multipliers.cfg.
+    if State.HasAuthority ~= true then return end
 
     local payload_lines = {
         "enabled=" .. tostring(enabled_flag),
@@ -1683,6 +1770,8 @@ end
 -- Core state synchronization (runs on GameThread)
 local function sync_state(force)
     State.SyncTick = State.SyncTick + 1
+    State.TrailStage = "sync_start"
+    write_trail(false)
 
     local world = nil
     local pc = get_local_pc()
@@ -1794,6 +1883,7 @@ local function sync_state(force)
     State.LastGameMode = mode
 
     local has_auth = check_has_authority(gs)
+    State.HasAuthority = has_auth
     local session_info = read_session_info_cached(gs, force or phase_changed or mode_changed, phase, mode, has_auth, pc)
     local runtime_cfg = {}
     for k, v in pairs(Config) do runtime_cfg[k] = v end
@@ -1811,7 +1901,11 @@ local function sync_state(force)
         log("Policy state: allowed=" .. tostring(allowed) .. " reason=" .. tostring(reason))
     end
 
-    refresh_survivors(gs, force, phase)
+    -- Body-change hardening: written BEFORE the scan so a crash inside pawn access leaves
+    -- stage=survivors in runtime\trail.prev.txt on the next launch.
+    State.TrailStage = "survivors"
+    write_trail(true)
+    refresh_survivors(gs, force, phase, has_auth, pc)
 
     local mode_valid = (mode == 0 or mode == 1 or mode == 3 or mode == 4)
     local active = allowed and (phase == 2) and mode_valid
@@ -1819,6 +1913,7 @@ local function sync_state(force)
 
     push_native_config(enabled_flag)
     push_native_multipliers(enabled_flag)
+    State.TrailStage = "native_push"
     -- H1/M9: a native-side fail-closed reason (write-failure disarm, foreign
     -- instance, internal error) always wins over the policy reason for the
     -- HUD/status display, because the native side may still be armed otherwise.
@@ -1853,12 +1948,16 @@ local function sync_state(force)
         State.HookNeverMatched = false
     end
 
+    State.TrailStage = "hud"
+    write_trail(false)
     update_hud(gs, pc, world, phase, mode_valid, allowed, active)
 
     -- M16: runtime\status.txt at most every ~2 s, and on forced sync.
     if force or (State.SyncTick - State.Status.LastWriteTick) >= STATUS_WRITE_INTERVAL_TICKS then
         write_status_file(phase, mode, session_info and session_info.player_count or -1, allowed, active, reason)
     end
+    State.TrailStage = "sync_end"
+    write_trail(false)
 end
 
 local function can_attempt_hook(id)
