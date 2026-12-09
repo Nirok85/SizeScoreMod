@@ -175,5 +175,30 @@ local policy_no_solo = { enabled = true, require_private_lobby = true, respect_n
 p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 1 }, true, policy_no_solo)
 assert_eq(p_ok, false, "block solo when allow_offline_solo=false")
 
+-- 7b. supports_mods flag is now populated and reachable (was dead before)
+p_ok, p_reason = SizeMath.evaluate_session_policy(
+    { state = "active", has_session = true, settings_complete = true, is_private = true,
+      session_tag = "SearchTag_36", supports_mods = false }, true, policy_cfg)
+assert_eq(p_ok, false, "block supports_mods=false")
+assert_eq(p_reason, "lobby_no_mods", "supports_mods reason")
+
+-- 7c. LAN/listen without OnlineSession: fail-closed by default, opt-in allowed
+local policy_lan = { enabled = true, require_private_lobby = true, respect_no_mods_tag = true,
+                     allow_offline_solo = true, allow_lan_without_session = true }
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 2 }, true, policy_lan)
+assert_eq(p_ok, true, "allow LAN when opted in")
+assert_eq(p_reason, "lan_unverified_allowed", "LAN allowed reason")
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 2 }, true, policy_cfg)
+assert_eq(p_ok, false, "LAN blocked by default (fail-closed)")
+assert_eq(p_reason, "unverified_multiplayer_session", "LAN default reason")
+
+-- 8. normalize_size_key uses explicit canonical keys; parser is anchored
+assert_eq(SizeMath.normalize_size_key(0.5), "0.5", "normalize 0.5")
+assert_eq(SizeMath.normalize_size_key(1.0), "1.0", "normalize 1.0")
+assert_eq(SizeMath.normalize_size_key(1.5), "1.5", "normalize 1.5")
+assert_eq(SizeMath.normalize_size_key(1.25), "1.25", "normalize 1.25")
+assert_eq(SizeMath.parse_size_from_class_name("Foo_UE5.6_Bar"), nil, "no false positive on version-like number")
+assert_near(SizeMath.parse_size_from_class_name("BP_Survivor_1.4_C"), 1.4, 1e-6, "anchored dotted size parse")
+
 print(string.format("SizeMath checks=%d failures=%d", checks, failures))
 if failures > 0 then os.exit(1) end

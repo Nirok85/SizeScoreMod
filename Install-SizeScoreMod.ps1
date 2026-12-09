@@ -48,23 +48,39 @@ if (Test-Path $targetConfigPath) {
     Copy-Item -Path $targetConfigPath -Destination $preservedConfig -Force
 }
 
-if (Test-Path $targetModDir) {
-    Remove-Item -Path $targetModDir -Recurse -Force
+# NOTE on config updates: shipped defaults live in Scripts\config_defaults.lua and
+# are always replaced with the new version, so newly added options take effect.
+# The user's Scripts\config.lua is only overrides (merged on top of the defaults)
+# and is preserved here.
+try {
+    if (Test-Path $targetModDir) {
+        Remove-Item -Path $targetModDir -Recurse -Force
+    }
+
+    New-Item -ItemType Directory -Path $targetModDir -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $targetModDir "Scripts") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $targetModDir "bin") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $targetModDir "runtime") -Force | Out-Null
+
+    Copy-Item -Path (Join-Path $sourceModDir "enabled.txt") -Destination (Join-Path $targetModDir "enabled.txt") -Force
+    Copy-Item -Path (Join-Path $sourceModDir "Scripts\*") -Destination (Join-Path $targetModDir "Scripts\") -Force
+    Copy-Item -Path (Join-Path $sourceModDir "bin\*") -Destination (Join-Path $targetModDir "bin\") -Force
+
+    if ($preservedConfig -and (Test-Path $preservedConfig)) {
+        Copy-Item -Path $preservedConfig -Destination $targetConfigPath -Force
+        Write-Host "Preserved existing user config at $targetConfigPath"
+    }
 }
-
-New-Item -ItemType Directory -Path $targetModDir -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $targetModDir "Scripts") -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $targetModDir "bin") -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $targetModDir "runtime") -Force | Out-Null
-
-Copy-Item -Path (Join-Path $sourceModDir "enabled.txt") -Destination (Join-Path $targetModDir "enabled.txt") -Force
-Copy-Item -Path (Join-Path $sourceModDir "Scripts\*") -Destination (Join-Path $targetModDir "Scripts\") -Force
-Copy-Item -Path (Join-Path $sourceModDir "bin\*") -Destination (Join-Path $targetModDir "bin\") -Force
-
-if ($preservedConfig -and (Test-Path $preservedConfig)) {
-    Copy-Item -Path $preservedConfig -Destination $targetConfigPath -Force
-    Remove-Item -Path $preservedConfig -Force -ErrorAction SilentlyContinue
-    Write-Host "Preserved existing user config at $targetConfigPath"
+finally {
+    if ($preservedConfig -and (Test-Path $preservedConfig)) {
+        # If the install failed before restoring the user config, put it back now.
+        if (-not (Test-Path $targetConfigPath)) {
+            New-Item -ItemType Directory -Path (Split-Path -Parent $targetConfigPath) -Force | Out-Null
+            Copy-Item -Path $preservedConfig -Destination $targetConfigPath -Force
+            Write-Host "Restored user config after a failed update: $targetConfigPath"
+        }
+        Remove-Item -Path $preservedConfig -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Write-Host "Installed SizeScoreMod successfully to $targetModDir"

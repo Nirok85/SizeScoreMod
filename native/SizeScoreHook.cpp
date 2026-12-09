@@ -7,6 +7,17 @@
 #include <wchar.h>
 #include <functional>
 
+// UE4SS v4 declares hook types as RC::Unreal::UObject / RC::Unreal::FFrame.
+// We only need forward declarations: the callback receives references/pointers
+// and never touches their members, so no engine headers are required. Using the
+// *exact* same std::function signature as UE4SS removes the former unsafe
+// type-punning between void*& and FFrame& (undefined behaviour that only worked
+// by accident of the MSVC ABI).
+namespace RC { namespace Unreal {
+    class UObject;
+    struct FFrame;
+}}
+
 extern "C" {
 
 struct FScriptArray {
@@ -46,6 +57,25 @@ struct RecentEvent {
     double mult;
     double carry_after;
 };
+
+// ---------------------------------------------------------------------------
+// UE 5.6 FFrame slot offsets (verified live). Kept as named constants instead of
+// magic q[N] indices. These are still engine-version coupled: the q[..] values
+// are validated at runtime (q[OFF_NODE] == target UFunction and
+// q[OFF_OBJECT] == Context) and any mismatch fails closed before mutation.
+// ---------------------------------------------------------------------------
+static_assert(sizeof(void*) == 8, "SizeScoreHook requires a 64-bit build");
+static const int FFRAME_OFF_NODE    = 2;   // +0x10 : UFunction* Node
+static const int FFRAME_OFF_OBJECT  = 3;   // +0x18 : UObject* Object
+static const int FFRAME_OFF_CODE    = 4;   // +0x20 : uint8* Code
+static const int FFRAME_OFF_LOCALS  = 5;   // +0x28 : uint8* Locals
+static const int FFRAME_OFF_OUTPARMS = 16; // +0x80 : FOutParmRec* OutParms
+static const int FFRAME_MIN_BYTES   = 0x88; // 17 slots are read
+
+// Out-parameter resolution mode for diagnostics (see extract_and_validate...).
+// 0 = unset, 1 = matched by FProperty*, 2 = positional fallback (first two
+// resolvable out params, validated later by pointer/alignment checks).
+static volatile LONG g_outparam_mode = 0;
 
 static SRWLOCK g_lock = SRWLOCK_INIT;
 static wchar_t g_mod_root[MAX_PATH] = {0};
@@ -121,6 +151,18 @@ static void set_abi_status(const char* status, LONG ok_flag) {
 
 static void make_runtime_path(wchar_t* out, size_t cap, const wchar_t* filename) {
     swprintf_s(out, cap, L"%ls\\runtime\\%ls", g_mod_root, filename);
+}
+
+// Guarantee the mod's runtime directory exists before any config/stats I/O.
+// Previously it was created only in DllMain, so a manual install (or a failed
+// DLL attach) made the Lua->native config push fail silently.
+static void ensure_runtime_dir() {
+    if (g_mod_root[0] == L'\0') return;
+    wchar_t rt[MAX_PATH] = {0};
+    make_runtime_path(rt, MAX_PATH, L"");
+    size_t n = wcslen(rt);
+    if (n > 0 && rt[n - 1] == L'\\') rt[n - 1] = L'\0';
+    if (rt[0] != L'\0') CreateDirectoryW(rt, nullptr);
 }
 
 static uint64_t parse_hex_u64(const char* s) {
@@ -234,27 +276,35 @@ static int extract_and_validate_frame_seh(
     const char** out_err_msg
 ) {
     __try {
-        if (!is_valid_mem(q, 0x88, false)) {
+        if (!is_valid_mem(q, FFRAME_MIN_BYTES, false)) {
             *out_err_msg = "fframe_unreadable";
             return FRAME_STATUS_ERR_FRAME_MEM;
         }
-        if (q[2] != target_fn) {
+        if (q[FFRAME_OFF_NODE] != target_fn) {
             return FRAME_STATUS_SKIP;
         }
-        if (!is_canonical_ptr(ctx) || q[3] != (uint64_t)ctx) {
+        if (!is_canonical_ptr(ctx) || q[FFRAME_OFF_OBJECT] != (uint64_t)ctx) {
             *out_err_msg = "fframe_object_mismatch";
             return FRAME_STATUS_ERR_OBJECT_MISMATCH;
         }
 
-        uint8_t* locals = (uint8_t*)q[5];       // +0x28 = Locals
-        FOutParmRec* out = (FOutParmRec*)q[16]; // +0x80 = OutParms
+        uint8_t* locals = (uint8_t*)q[FFRAME_OFF_LOCALS];        // +0x28 = Locals
+        FOutParmRec* out = (FOutParmRec*)q[FFRAME_OFF_OUTPARMS]; // +0x80 = OutParms
 
         FScriptArray* ps_arr = nullptr;
         FScriptArray* pts_arr = nullptr;
 
+        // Resolve the two array out-params. When UE4SS exposes real FProperty*
+        // addresses (ps_prop / pts_prop) they are matched by identity; otherwise
+        // we fall back to positional order (first two resolvable out params).
+        // The positional path is self-validating: the "points" array is later
+        // treated as int32 and the "PlayerStates" array pointers are alignment
+        // and readability checked, so a swapped layout trips
+        // FRAME_STATUS_ERR_BAD_PS_PTR and fails closed before any mutation.
         if (out) {
             int idx = 0;
-            for (FOutParmRec* cur = out; cur && idx < 4; cur = cur->Next, idx++) {
+            bool matched_prop = false;
+            for (FOutParmRec* cur = out; cur && idx < 8; cur = cur->Next, idx++) {
                 if (!is_valid_mem(cur, sizeof(FOutParmRec), false)) {
                     *out_err_msg = "outparms_unreadable";
                     return FRAME_STATUS_ERR_OUTPARMS_MEM;
@@ -262,14 +312,19 @@ static int extract_and_validate_frame_seh(
                 if (!cur->PropAddr || !is_valid_mem(cur->PropAddr, sizeof(FScriptArray), false)) continue;
                 if (ps_prop && (uint64_t)cur->Property == ps_prop) {
                     ps_arr = (FScriptArray*)cur->PropAddr;
+                    matched_prop = true;
                 } else if (pts_prop && (uint64_t)cur->Property == pts_prop) {
                     pts_arr = (FScriptArray*)cur->PropAddr;
-                } else if (idx == 0 && !ps_arr) {
-                    ps_arr = (FScriptArray*)cur->PropAddr;
-                } else if (idx == 1 && !pts_arr) {
-                    pts_arr = (FScriptArray*)cur->PropAddr;
+                    matched_prop = true;
+                } else if (!ps_prop && !pts_prop) {
+                    if (idx == 0 && !ps_arr) {
+                        ps_arr = (FScriptArray*)cur->PropAddr;
+                    } else if (idx == 1 && !pts_arr) {
+                        pts_arr = (FScriptArray*)cur->PropAddr;
+                    }
                 }
             }
+            InterlockedExchange(&g_outparam_mode, matched_prop ? 1 : 2);
         }
 
         if ((!ps_arr || !pts_arr) && locals && is_valid_mem(locals, 0x20, false)) {
@@ -380,16 +435,53 @@ static int process_frame_core(void* ctx, uint64_t* q, void* res) {
     return FRAME_STATUS_OK;
 }
 
-static void OnPreProcessLocalScript(void* ctx, void*& frame_ref, void* res) {
-    if (!g_enabled) return;
-    process_frame_core(ctx, (uint64_t*)&frame_ref, res);
+// Use UE4SS's exact argument types. The std::function<void(...)> registered
+// with UE4SS discards the frame status, which the test export returns.
+static int OnPreProcessLocalScript(RC::Unreal::UObject* ctx, RC::Unreal::FFrame& stack, void* res) {
+    return process_frame_core((void*)ctx, (uint64_t*)&stack, res);
 }
 
 __declspec(dllexport) int32_t __cdecl SizeScoreTestEvaluateFrame(void* ctx, void* frame_ptr, void* res) {
     return (int32_t)process_frame_core(ctx, (uint64_t*)frame_ptr, res);
 }
 
-typedef void (*FnRegPLS)(std::function<void(void*, void*&, void*)>);
+// Test-only entry point that exercises the REAL callback path (FFrame& binding),
+// i.e. the `&stack` reinterpretation that production depends on. The regular
+// SizeScoreTestEvaluateFrame above bypasses it and only tests frame extraction,
+// which previously left the riskiest code untested.
+__declspec(dllexport) int32_t __cdecl SizeScoreTestInvokeCallback(void* ctx, void* frame_ptr, void* res) {
+    if (!frame_ptr) return FRAME_STATUS_SKIP;
+    return OnPreProcessLocalScript((RC::Unreal::UObject*)ctx, *(RC::Unreal::FFrame*)frame_ptr, res);
+}
+
+typedef void (*FnRegPLS)(std::function<void(RC::Unreal::UObject*, RC::Unreal::FFrame&, void*)>);
+
+// Resolve an exported symbol whose MSVC-mangled name starts with `prefix`
+// (after the leading '?'). This keeps the hook working across UE4SS builds whose
+// mangled name may differ from the one hardcoded below, instead of failing with
+// "missing_pre_pls_export" on a version change.
+static FARPROC find_export_by_prefix(HMODULE mod, const char* prefix) {
+    if (!mod || !prefix) return nullptr;
+    BYTE* base = (BYTE*)mod;
+    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return nullptr;
+    if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return nullptr;
+    IMAGE_DATA_DIRECTORY* dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (!dir->VirtualAddress || !dir->Size) return nullptr;
+    IMAGE_EXPORT_DIRECTORY* exp = (IMAGE_EXPORT_DIRECTORY*)(base + dir->VirtualAddress);
+    DWORD* names = (DWORD*)(base + exp->AddressOfNames);
+    size_t prefix_len = strlen(prefix);
+    for (DWORD i = 0; i < exp->NumberOfNames; i++) {
+        const char* nm = (const char*)(base + names[i]);
+        if (nm && nm[0] == '?' && strncmp(nm + 1, prefix, prefix_len) == 0) {
+            // Let the loader resolve the export, including forwarded exports.
+            if (FARPROC proc = GetProcAddress(mod, nm)) return proc;
+        }
+    }
+    return nullptr;
+}
 
 static void read_ue4ss_version(HMODULE ue4ss) {
     wchar_t mod_path[MAX_PATH] = {0};
@@ -434,17 +526,23 @@ __declspec(dllexport) int CmdEnsureHook(void* L) {
         "?RegisterProcessLocalScriptFunctionPreCallback@Hook@Unreal@RC@@YAXV?$function@$$A6AXPEAVUObject@Unreal@RC@@AEAUFFrame@23@PEAX@Z@std@@@Z"
     );
     if (!reg_pls) {
+        // Fallback for UE4SS builds whose mangled export name differs: scan the
+        // DLL export table for the same unmangled API prefix.
+        reg_pls = (FnRegPLS)find_export_by_prefix(ue4ss, "RegisterProcessLocalScriptFunctionPreCallback@");
+    }
+    if (!reg_pls) {
         InterlockedExchange(&g_registered, 0);
         set_abi_status("missing_pre_pls_export", 0);
         return 0;
     }
-    reg_pls(std::function<void(void*, void*&, void*)>(OnPreProcessLocalScript));
+    reg_pls(std::function<void(RC::Unreal::UObject*, RC::Unreal::FFrame&, void*)>(OnPreProcessLocalScript));
     set_abi_status("ok", 1);
     return 0;
 }
 
 __declspec(dllexport) int CmdConfigure(void* L) {
     (void)L;
+    ensure_runtime_dir();
     wchar_t path[MAX_PATH];
     make_runtime_path(path, MAX_PATH, L"config.cfg");
 
@@ -491,6 +589,7 @@ __declspec(dllexport) int CmdConfigure(void* L) {
 
 __declspec(dllexport) int CmdSyncMultipliers(void* L) {
     (void)L;
+    ensure_runtime_dir();
     wchar_t path[MAX_PATH];
     make_runtime_path(path, MAX_PATH, L"multipliers.cfg");
 
@@ -599,8 +698,19 @@ __declspec(dllexport) int CmdResetStats(void* L) {
     return 0;
 }
 
+// Explicitly disarm the hook from Lua. Used when post-load validation fails so
+// the process never keeps a "registered but unusable" hook in an ambiguous
+// state (previously only g_enabled=0 was relied upon).
+__declspec(dllexport) int CmdDisable(void* L) {
+    (void)L;
+    InterlockedExchange(&g_enabled, 0);
+    set_abi_status("disabled_by_lua", 0);
+    return 0;
+}
+
 __declspec(dllexport) int CmdWriteStats(void* L) {
     (void)L;
+    ensure_runtime_dir();
     wchar_t path[MAX_PATH];
     make_runtime_path(path, MAX_PATH, L"stats.txt");
 
@@ -614,9 +724,16 @@ __declspec(dllexport) int CmdWriteStats(void* L) {
     fprintf(f, "abi_errors=%ld\n", g_abi_errors);
     fprintf(f, "abi_status=%s\n", g_abi_status);
     fprintf(f, "ue4ss_version=%s\n", g_ue4ss_version);
+    // MSVC substitutes the source file's modification time at build time.
+    fprintf(f, "build_stamp=%s\n", __TIMESTAMP__);
+#ifdef SIZESCORE_SOURCE_SHA256
+    // The source hash identifies the contents independently of checkout time.
+    fprintf(f, "source_sha256=%s\n", SIZESCORE_SOURCE_SHA256);
+#endif
     fprintf(f, "enabled=%ld\n", g_enabled);
     fprintf(f, "round_token=%llu\n", (unsigned long long)g_round_token);
     fprintf(f, "sync_gen=%llu\n", (unsigned long long)g_sync_gen);
+    fprintf(f, "outparam_mode=%ld\n", InterlockedCompareExchange(&g_outparam_mode, 0, 0));
     fprintf(f, "total_events=%lld\n", (long long)g_total_events);
     fprintf(f, "total_base=%lld\n", (long long)g_total_base);
     fprintf(f, "total_scaled=%lld\n", (long long)g_total_scaled);

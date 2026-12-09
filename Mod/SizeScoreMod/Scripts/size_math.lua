@@ -9,12 +9,17 @@ local function clamp(val, lo, hi)
     return val
 end
 
+--- Canonical override key for a numeric body size.
+--- Integer-valued sizes -> "%.1f" (e.g. 1.0), everything else -> trimmed "%.2f"
+--- (0.5, 1.5, 1.25). The previous implementation used a convoluted
+--- "is integer" test that only produced correct keys by accident; this is the
+--- explicit form.
 function M.normalize_size_key(size_val)
     if type(size_val) ~= "number" or size_val ~= size_val or size_val <= 0 then
         return nil
     end
     local rounded = math.floor(size_val * 100 + 0.5) / 100
-    if math.abs(rounded - math.floor(rounded + 0.5)) < 1e-6 then
+    if math.abs(rounded - math.floor(rounded)) < 1e-9 then
         return string.format("%.1f", rounded)
     end
     local s = string.format("%.2f", rounded)
@@ -42,7 +47,9 @@ function M.parse_size_from_class_name(name)
         local v = tonumber(a .. "." .. b)
         if v and v > 0 then return v end
     end
-    a, b = name:match("(%d+)%.(%d+)")
+    -- Dotted form must be anchored to a separator/end so version-like numbers
+    -- ("UE5.6") embedded in an arbitrary class name are not misread as a size.
+    a, b = name:match("[_%-xX](%d+)%.(%d+)[^%d]*$")
     if a and b then
         local v = tonumber(a .. "." .. b)
         if v and v > 0 then return v end
@@ -210,7 +217,13 @@ function M.evaluate_session_policy(session_info, has_authority, cfg)
             return false, "player_count_unknown"
         end
         if session_info.player_count > 1 then
-            return false, "unverified_multiplayer_session"
+            -- LAN/listen games without an online session cannot be inspected for
+            -- privacy/tag guarantees. Fail closed by default; allow an explicit
+            -- opt-in via allow_lan_without_session for trusted LAN hosts.
+            if cfg.allow_lan_without_session ~= true then
+                return false, "unverified_multiplayer_session"
+            end
+            return true, "lan_unverified_allowed"
         end
         if cfg.allow_offline_solo == false then
             return false, "offline_solo_disallowed"
@@ -242,11 +255,17 @@ function M.evaluate_session_policy(session_info, has_authority, cfg)
     return true, "private_lobby_allowed"
 end
 
---- Compute display tier ("low", "mid", "high") matching WBP_LookPoint color logic.
---- Green: <= 25, Cyan: 26..40, Orange + SC_AddCoin: > 40.
+-- WBP_LookPoint popup color thresholds (mirrored by the game UI).
+-- Green: <= POPUP_TIER_GREEN_MAX, Cyan: > green and <= CYAN_MAX, Orange: above.
+M.POPUP_TIER_GREEN_MAX = 25
+M.POPUP_TIER_CYAN_MAX = 40
+
+--- Classify an observation amount into the game's popup tier. Kept as an
+--- explicit, testable reference of the WBP_LookPoint thresholds used for
+--- diagnostics (the actual coloring is done by the game after the native hook).
 function M.classify_popup_tier(points)
-    if points > 40 then return "orange" end
-    if points > 25 then return "cyan" end
+    if points > M.POPUP_TIER_CYAN_MAX then return "orange" end
+    if points > M.POPUP_TIER_GREEN_MAX then return "cyan" end
     return "green"
 end
 

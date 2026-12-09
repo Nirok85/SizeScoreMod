@@ -63,7 +63,13 @@ int wmain(int argc, wchar_t** argv) {
     FnLuaCmd cmd_reset = (FnLuaCmd)GetProcAddress(hDll, "CmdResetStats");
     FnLuaCmd cmd_stats = (FnLuaCmd)GetProcAddress(hDll, "CmdWriteStats");
     FnEvalFrame eval_frame = (FnEvalFrame)GetProcAddress(hDll, "SizeScoreTestEvaluateFrame");
+    FnEvalFrame eval_cb = (FnEvalFrame)GetProcAddress(hDll, "SizeScoreTestInvokeCallback");
     assert(cmd_cfg && cmd_sync && cmd_reset && cmd_stats && eval_frame);
+    if (!eval_cb) {
+        fprintf(stderr, "ERROR: SizeScoreTestInvokeCallback missing - rebuild bin/SizeScoreHook.dll with native/build.bat\n");
+        FreeLibrary(hDll);
+        return 3;
+    }
 
     // Dummy aligned objects in memory (must satisfy 8-byte alignment & readable 16 bytes)
     alignas(16) uint8_t fake_hunter[64] = {1};
@@ -209,8 +215,49 @@ int wmain(int argc, wchar_t** argv) {
     assert(st == -6); // FRAME_STATUS_ERR_BAD_PS_PTR
     assert(pts_items[0] == 45);
 
+    // 8. REAL callback path: production scales through OnPreProcessLocalScript
+    //    (FFrame& reference binding). SizeScoreTestEvaluateFrame bypasses it,
+    //    so this scenario closes that coverage gap.
+    cmd_cfg(nullptr); // re-enable after the ABI fault in scenario 7
+    sprintf_s(
+        mult_buf,
+        "enabled=1\nround_token=3\n"
+        "ps=%llX|0.5000|0.5000|Hider05\n"
+        "ps=%llX|1.5000|1.5000|Hider15\n"
+        "ps=%llX|1.7000|1.7000|Hider17\n",
+        (unsigned long long)(uintptr_t)fake_ps05,
+        (unsigned long long)(uintptr_t)fake_ps15,
+        (unsigned long long)(uintptr_t)fake_ps17
+    );
+    write_file_utf8(mult_path, mult_buf);
+    cmd_sync(nullptr);
+
+    ps_items[0] = (uint64_t)(uintptr_t)fake_ps05;
+    ps_items[1] = (uint64_t)(uintptr_t)fake_ps15;
+    ps_items[2] = (uint64_t)(uintptr_t)fake_ps17;
+    ps_arr.Num = 3; ps_arr.Max = 4;
+    pts_arr.Num = 3; pts_arr.Max = 4;
+    pts_items[0] = 45; pts_items[1] = 45; pts_items[2] = 45;
+    frame.slots[2] = (uint64_t)(uintptr_t)fake_fn;
+    frame.slots[3] = (uint64_t)(uintptr_t)fake_hunter;
+    frame.slots[16] = (uint64_t)(uintptr_t)&rec_ps;
+    st = eval_cb(fake_hunter, &frame, nullptr);
+    assert(st == 1); // FRAME_STATUS_OK
+    assert(pts_items[0] == 22);
+    assert(pts_items[1] == 67);
+    assert(pts_items[2] == 76);
+
+    frame.slots[2] = 0;
+    assert(eval_cb(fake_hunter, &frame, nullptr) == 0); // FRAME_STATUS_SKIP
+    frame.slots[2] = (uint64_t)(uintptr_t)fake_fn;
+    ps_arr.Num = 0; pts_arr.Num = 0;
+    assert(eval_cb(fake_hunter, &frame, nullptr) == 2); // FRAME_STATUS_OK_EMPTY
+    frame.slots[16] = 0x1234ULL;
+    assert(eval_cb(fake_hunter, &frame, nullptr) == -3); // FRAME_STATUS_ERR_OUTPARMS_MEM
+    assert(pts_items[0] == 22 && pts_items[1] == 67 && pts_items[2] == 76);
+
     cmd_reset(nullptr);
     FreeLibrary(hDll);
-    printf("Native hook C++ checks PASSED (7 scenarios)\n");
+    printf("Native hook C++ checks PASSED (8 scenarios)\n");
     return 0;
 }

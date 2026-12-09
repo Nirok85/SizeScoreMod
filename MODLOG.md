@@ -17,3 +17,14 @@
 ## Verification Summary
 - **Offline + Native C++ Suite** (`tests/run_tests.py`): `SizeMath checks=66 failures=0`, syntax/config validation OK, compiled `test_native_hook.exe` passed 7 real-DLL `FFrame`/`OutParms`/`Locals`/ABI-rejection scenarios.
 - **Live In-Game Verification** (`PenguinHotel-Win64-Shipping.exe`, `cLeon_game?listen`): verified `abi_ok=1`, `0.5x/1.5x/1.7x` scaling with exact carry conservation, TeamBattle (`GameMode=4`), `AddToViewDataForce(+500)` immunity, `SyncRankning(Client)` sorting, `Hide`/`Search`/`ChainTag` HUD states, and `WBP_LookPoint_C` popup spawning.
+
+## 2026-12-09 — Full Audit & Fixes
+Text report: `AUDIT.txt` (17 findings, all fixed).
+
+- **Native ABI safety**: callback now uses the exact UE4SS signature via `RC::Unreal::UObject` / `RC::Unreal::FFrame` forward declarations (removed `void*&` type-punning UB). Export lookup has a prefix-scan fallback; new `SizeScoreTestInvokeCallback` export covers the real `FFrame&` path in tests (scenario 8). FFrame offsets are named constants + `static_assert`; out-param mode (`FProperty*` vs positional) is instrumented in `stats.txt`.
+- **Reliability**: `ensure_runtime_dir()` now runs before every native file I/O; `CmdDisable` lets Lua disarm a registered-but-unusable hook; `build_stamp=__TIMESTAMP__` enables stale-DLL detection in `run_tests.py`.
+- **Policy**: `supports_mods` is derived from `SessionTag` (dead branch fixed); LAN/listen without online session is opt-in via `allow_lan_without_session` (default fail-closed); session inspection is throttled/cached (~2 s) instead of every 250 ms.
+- **Config**: split into `config_defaults.lua` (shipped, overwritten) + `config.lua` (user overrides, preserved), so new options propagate on update; installer restores user config in a `finally` block.
+- **Misc**: explicit `normalize_size_key`, anchored size parser, `SetVisibility` enum constants, VS 2026 paths, Python 3.8+ compatible tests, documented empty `enabled.txt`.
+- **Action required**: rebuild `bin/SizeScoreHook.dll` (`native/build.bat`) — the checked-in DLL predates these changes — then run `python tests/run_tests.py`.
+

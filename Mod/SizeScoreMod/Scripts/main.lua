@@ -17,30 +17,48 @@ local MOD_ROOT = resolve_mod_root()
 local SizeMath = dofile(MOD_ROOT .. "\\Scripts\\size_math.lua")
 local Config = {}
 
-local function load_config()
-    local ok, res = pcall(dofile, MOD_ROOT .. "\\Scripts\\config.lua")
-    if ok and type(res) == "table" then
-        Config = res
-    else
-        Config = {
-            enabled = true,
-            multiplier_mode = "linear_with_overrides",
-            size_overrides = {},
-            min_multiplier = 0.1,
-            max_multiplier = 10.0,
-            rounding = "carry",
-            min_points = 0,
-            require_private_lobby = true,
-            respect_no_mods_tag = true,
-            allow_offline_solo = true,
-            allow_degraded_fallback = false,
-            show_hud_badge = true,
-            hud_offset_x = 24,
-            hud_offset_y = 22,
-            hotkey_toggle = "F7",
-            debug_log = false,
-        }
+--- Shallow/recursive merge: values from `src` override `dst`.
+local function merge_config(dst, src)
+    if type(src) ~= "table" then return dst end
+    for k, v in pairs(src) do
+        if type(v) == "table" and type(dst[k]) == "table" then
+            merge_config(dst[k], v)
+        else
+            dst[k] = v
+        end
     end
+    return dst
+end
+
+local function load_config()
+    -- Built-in defaults are the last-resort fallback (also used if a shipped
+    -- config file is missing/corrupt).
+    local defaults = {
+        enabled = true,
+        multiplier_mode = "linear_with_overrides",
+        size_overrides = {},
+        min_multiplier = 0.1,
+        max_multiplier = 10.0,
+        rounding = "carry",
+        min_points = 0,
+        require_private_lobby = true,
+        respect_no_mods_tag = true,
+        allow_offline_solo = true,
+        allow_lan_without_session = false,
+        allow_degraded_fallback = false,
+        show_hud_badge = true,
+        hud_offset_x = 24,
+        hud_offset_y = 22,
+        hotkey_toggle = "F7",
+        debug_log = false,
+    }
+    -- Shipped defaults (overwritten on every update, so NEW keys always apply).
+    local ok_def, def = pcall(dofile, MOD_ROOT .. "\\Scripts\\config_defaults.lua")
+    if ok_def and type(def) == "table" then merge_config(defaults, def) end
+    -- User overrides (preserved across updates).
+    local ok_user, user = pcall(dofile, MOD_ROOT .. "\\Scripts\\config.lua")
+    if ok_user and type(user) == "table" then merge_config(defaults, user) end
+    Config = defaults
 end
 
 load_config()
@@ -76,6 +94,12 @@ local function sanitize_label(s)
     return s
 end
 
+-- ESlateVisibility: Visible=0, Collapsed=1, Hidden=2, HitTestInvisible=3,
+-- SelfHitTestInvisible=4. (Value 2 is Hidden, not Collapsed — the old inline
+-- comments were wrong even though the visual result is the same for an overlay.)
+local VIS_HIDDEN = 2
+local VIS_HIT_TEST_INVISIBLE = 3
+
 -- Runtime State
 local State = {
     RuntimeEnabled = true,
@@ -88,6 +112,7 @@ local State = {
         SyncMultipliers = nil,
         ResetStats = nil,
         WriteStats = nil,
+        Disable = nil,
     },
     Hooked = {},
     DegradedMode = false,
@@ -104,6 +129,11 @@ local State = {
     PolicyAllowed = false,
     PolicyReason = "initializing",
     LastPolicyLog = "",
+    -- Session policy is expensive to inspect (FindFirstOf + TMap walk). Cache it
+    -- and refresh on a tick cadence, on GameState or player-count change, or when forced.
+    SessionCache = { info = nil, tick = 0, players = -1 },
+    SyncTick = 0,
+    WriteWarned = false,
     Hud = {
         Widget = nil,
         Border = nil,
@@ -177,6 +207,13 @@ local function init_native_hook()
         end
     end
 
+    -- Optional hardening export: older DLL builds may not provide it, in which
+    -- case the mod still works (absence is not an error).
+    local disable_fn = package.loadlib(dll_path, "CmdDisable")
+    if disable_fn then
+        State.Native.Disable = disable_fn
+    end
+
     if not ok_syms then
         handle_native_unavailable("missing_exports")
         return false
@@ -192,6 +229,8 @@ local function init_native_hook()
     local st = read_native_stats_status()
     if not st or st.hook_registered ~= "1" or st.abi_ok ~= "1" then
         local st_reason = (st and st.abi_status) or "hook_registration_failed"
+        -- Explicitly disarm so a "registered but unusable" hook never lingers.
+        if State.Native.Disable then pcall(State.Native.Disable) end
         handle_native_unavailable(st_reason)
         return false
     end
@@ -208,6 +247,11 @@ end
 local function write_text_file(path, content)
     local f, err = io.open(path, "w")
     if not f then
+        if not State.WriteWarned then
+            State.WriteWarned = true
+            log("WARNING: cannot write " .. tostring(path) .. " (" .. tostring(err) ..
+                "); native config sync is disabled until the runtime directory exists.")
+        end
         dlog("write_text_file failed " .. tostring(path) .. ": " .. tostring(err))
         return false
     end
@@ -313,7 +357,37 @@ local function read_session_info(gs)
     if not ok_iter then
         info.settings_complete = false
     end
+    -- Derive the previously-dead supports_mods flag from the session tag so the
+    -- policy's "lobby_no_mods" branch is reachable and consistent with the
+    -- explicit SearchTag_37 check.
+    if type(info.session_tag) == "string" then
+        info.supports_mods = not info.session_tag:find("SearchTag_37", 1, true)
+    end
     return info
+end
+
+-- Throttled session inspection: refresh when forced, when the tick budget has
+-- elapsed (~2 s at the 250 ms loop cadence), or immediately when GameState or
+-- player count changes. Avoids walking the OnlineSession settings on every tick.
+local SESSION_CACHE_TICKS = 8
+local function read_session_info_cached(gs, force)
+    State.SyncTick = State.SyncTick + 1
+    local cache = State.SessionCache
+    local gs_addr = addr_hex(gs)
+    local player_count = nil
+    if is_valid(gs) and gs.PlayerArray then
+        local ok_n, n = pcall(function() return gs.PlayerArray:GetArrayNum() end)
+        if ok_n and type(n) == "number" then player_count = n end
+    end
+    local stale_time = (not cache.info) or ((State.SyncTick - (cache.tick or 0)) >= SESSION_CACHE_TICKS)
+    local stale_players = (cache.players ~= player_count)
+    if force or stale_time or stale_players or not gs_addr or cache.gs_addr ~= gs_addr then
+        cache.info = read_session_info(gs)
+        cache.tick = State.SyncTick
+        cache.players = player_count
+        cache.gs_addr = gs_addr
+    end
+    return cache.info
 end
 
 local function load_variations_from_gs(gs)
@@ -595,7 +669,7 @@ end
 local function update_hud(gs, pc, world, phase, mode_valid, allowed, active)
     if not Config.show_hud_badge or not is_valid(gs) or not is_valid(pc) then
         if is_valid(State.Hud.Widget) then
-            pcall(function() State.Hud.Widget:SetVisibility(2) end) -- Collapsed
+            pcall(function() State.Hud.Widget:SetVisibility(VIS_HIDDEN) end) -- Hidden
         end
         return
     end
@@ -603,7 +677,7 @@ local function update_hud(gs, pc, world, phase, mode_valid, allowed, active)
     local has_auth = check_has_authority(gs)
     if not has_auth then
         if is_valid(State.Hud.Widget) then
-            pcall(function() State.Hud.Widget:SetVisibility(2) end)
+            pcall(function() State.Hud.Widget:SetVisibility(VIS_HIDDEN) end) -- Hidden
         end
         return
     end
@@ -611,13 +685,13 @@ local function update_hud(gs, pc, world, phase, mode_valid, allowed, active)
     local should_show = (phase == 1 or phase == 2 or phase == 3)
     if not should_show then
         if is_valid(State.Hud.Widget) then
-            pcall(function() State.Hud.Widget:SetVisibility(2) end)
+            pcall(function() State.Hud.Widget:SetVisibility(VIS_HIDDEN) end) -- Hidden
         end
         return
     end
 
     if not ensure_hud(pc, world) then return end
-    pcall(function() State.Hud.Widget:SetVisibility(3) end) -- HitTestInvisible
+    pcall(function() State.Hud.Widget:SetVisibility(VIS_HIT_TEST_INVISIBLE) end) -- HitTestInvisible
 
     local text_str = ""
     local col = { R = 0.90, G = 0.95, B = 1.0, A = 1.0 }
@@ -691,6 +765,7 @@ local function sync_state(force)
 
     local gs = get_game_state()
     if not is_valid(gs) then
+        State.SessionCache.info = nil
         if State.LastConfigSig ~= "" then
             push_native_config(0)
             push_native_multipliers(0)
@@ -715,6 +790,7 @@ local function sync_state(force)
     if State.Native.Loaded then
         local st = read_native_stats_status()
         if st and st.abi_ok == "0" then
+            if State.Native.Disable then pcall(State.Native.Disable) end
             handle_native_unavailable("runtime_abi:" .. tostring(st.abi_status or "error"))
         end
     end
@@ -731,7 +807,7 @@ local function sync_state(force)
     State.LastMainPhase = phase
 
     local has_auth = check_has_authority(gs)
-    local session_info = read_session_info(gs)
+    local session_info = read_session_info_cached(gs, force)
     local runtime_cfg = {}
     for k, v in pairs(Config) do runtime_cfg[k] = v end
     runtime_cfg.enabled = (Config.enabled ~= false) and State.RuntimeEnabled
@@ -855,7 +931,9 @@ local function register_controls()
         if key_enum then
             local ok = pcall(function()
                 RegisterKeyBind(key_enum, function()
-                    ExecuteInGameThread(toggle_runtime)
+                    if Config.hotkey_toggle ~= false then
+                        ExecuteInGameThread(toggle_runtime)
+                    end
                 end)
             end)
             if ok then
