@@ -1,0 +1,838 @@
+-- SizeScoreMod — Multiplayer Size-Based Hider Score Multiplier for MECCHA CHAMELEON
+-- Scales Survivor observation points on the Host/Server BEFORE AddtoViewDatas(Server) executes,
+-- ensuring authoritative LookState, WBP_LookPoint popups, tier colors/SFX, Hunter trails,
+-- WatchRanking leaderboards, Chicken winners, and TeamBattle results stay 100% synchronized
+-- across both modded and vanilla clients.
+
+local function resolve_mod_root()
+    local src = debug.getinfo(1, "S").source or ""
+    if src:sub(1, 1) == "@" then src = src:sub(2) end
+    src = src:gsub("/", "\\")
+    local root = src:match("^(.*)\\[Ss][Cc][Rr][Ii][Pp][Tt][Ss]\\main%.lua$")
+    if root and root ~= "" then return root end
+    return "ue4ss\\Mods\\SizeScoreMod"
+end
+
+local MOD_ROOT = resolve_mod_root()
+local SizeMath = dofile(MOD_ROOT .. "\\Scripts\\size_math.lua")
+local Config = {}
+
+local function load_config()
+    local ok, res = pcall(dofile, MOD_ROOT .. "\\Scripts\\config.lua")
+    if ok and type(res) == "table" then
+        Config = res
+    else
+        Config = {
+            enabled = true,
+            multiplier_mode = "linear_with_overrides",
+            size_overrides = {},
+            min_multiplier = 0.1,
+            max_multiplier = 10.0,
+            rounding = "carry",
+            min_points = 0,
+            decoy_multiplier = "same",
+            require_private_lobby = true,
+            respect_no_mods_tag = true,
+            allow_offline_solo = true,
+            show_hud_badge = true,
+            hud_offset_x = 24,
+            hud_offset_y = 22,
+            hotkey_toggle = "F7",
+            debug_log = false,
+        }
+    end
+end
+
+load_config()
+
+local function log(msg)
+    print("[SizeScoreMod] " .. tostring(msg) .. "\n")
+end
+
+local function dlog(msg)
+    if Config.debug_log then
+        print("[SizeScoreMod:debug] " .. tostring(msg) .. "\n")
+    end
+end
+
+local function is_valid(obj)
+    if not obj then return false end
+    local ok, res = pcall(function() return obj:IsValid() end)
+    return ok and res == true
+end
+
+local function addr_hex(obj)
+    if not is_valid(obj) then return nil end
+    local ok, addr = pcall(function() return obj:GetAddress() end)
+    if ok and type(addr) == "number" and addr > 0 then
+        return string.format("%X", addr)
+    end
+    return nil
+end
+
+local function sanitize_label(s)
+    s = tostring(s or ""):gsub("[\r\n|]+", " "):gsub("^%s+", ""):gsub("%s+$", "")
+    if #s > 36 then s = s:sub(1, 36) end
+    return s
+end
+
+-- Runtime State
+local State = {
+    RuntimeEnabled = true,
+    Native = {
+        Loaded = false,
+        EnsureHook = nil,
+        Configure = nil,
+        SyncMultipliers = nil,
+        ResetStats = nil,
+        WriteStats = nil,
+    },
+    Hooked = {},
+    DegradedMode = false,
+    ClassSizeMap = {},
+    VariationsLoaded = false,
+    LastSizeByPS = {},       -- [psHex] = { size, mult, class_name, label }
+    FallbackCarry = {},      -- [psHex] = float (only in DegradedMode)
+    RoundToken = 1,
+    LastWorldAddr = nil,
+    LastMainPhase = -1,
+    LastConfigSig = "",
+    LastMultSig = "",
+    PolicyAllowed = false,
+    PolicyReason = "initializing",
+    LastPolicyLog = "",
+    Hud = {
+        Widget = nil,
+        Border = nil,
+        Text = nil,
+        WorldAddr = nil,
+        LastText = "",
+        LastVis = nil,
+    },
+    HotkeyBound = false,
+    LoopRunning = false,
+}
+
+-- Load native pre-hook companion DLL
+local function init_native_hook()
+    local dll_path = MOD_ROOT .. "\\bin\\SizeScoreHook.dll"
+    local f = io.open(dll_path, "rb")
+    if not f then
+        log("WARNING: Native pre-hook DLL missing at " .. dll_path .. "; using degraded post-hook fallback.")
+        State.DegradedMode = true
+        return false
+    end
+    f:close()
+
+    local ensure_fn, err = package.loadlib(dll_path, "CmdEnsureHook")
+    if not ensure_fn then
+        log("WARNING: Failed loading SizeScoreHook.dll (" .. tostring(err) .. "); using degraded post-hook fallback.")
+        State.DegradedMode = true
+        return false
+    end
+
+    local ok_syms = true
+    local syms = {
+        Configure = "CmdConfigure",
+        SyncMultipliers = "CmdSyncMultipliers",
+        ResetStats = "CmdResetStats",
+        WriteStats = "CmdWriteStats",
+    }
+    State.Native.EnsureHook = ensure_fn
+    for k, sym in pairs(syms) do
+        local fn, e = package.loadlib(dll_path, sym)
+        if not fn then
+            log("WARNING: Missing symbol " .. sym .. " (" .. tostring(e) .. ")")
+            ok_syms = false
+        else
+            State.Native[k] = fn
+        end
+    end
+
+    if not ok_syms then
+        State.DegradedMode = true
+        return false
+    end
+
+    local ok_call, call_err = pcall(ensure_fn)
+    if not ok_call then
+        log("WARNING: CmdEnsureHook error: " .. tostring(call_err))
+        State.DegradedMode = true
+        return false
+    end
+
+    State.Native.Loaded = true
+    State.DegradedMode = false
+    log("Native ProcessLocalScriptFunction pre-hook armed (" .. dll_path .. ").")
+    return true
+end
+
+local function write_text_file(path, content)
+    local f, err = io.open(path, "w")
+    if not f then
+        dlog("write_text_file failed " .. tostring(path) .. ": " .. tostring(err))
+        return false
+    end
+    f:write(content)
+    f:flush()
+    f:close()
+    return true
+end
+
+-- Game object helpers
+local function get_game_state()
+    local gs = FindFirstOf("BP_GameState_cLeon_C")
+    if is_valid(gs) then return gs end
+    return nil
+end
+
+local function get_local_pc()
+    local pcs = FindAllOf("PlayerController")
+    if not pcs then return nil end
+    for _, pc in ipairs(pcs) do
+        if is_valid(pc) then
+            local ok, is_local = pcall(function() return pc:IsLocalPlayerController() end)
+            if ok and is_local then return pc end
+        end
+    end
+    return nil
+end
+
+local function check_has_authority(gs)
+    if not is_valid(gs) then return false end
+    local ok, auth = pcall(function() return gs:HasAuthority() end)
+    return ok and auth == true
+end
+
+local function read_session_info()
+    local info = {
+        has_session = false,
+        is_private = nil,
+        session_tag = nil,
+        supports_mods = nil,
+    }
+    local sub = FindFirstOf("OnlineSessionSubsystem")
+    if not is_valid(sub) then return info end
+
+    local ok_res, res = pcall(function() return sub:GetSessionSettings(FName("Default")) end)
+    if not ok_res or not is_valid(res) then return info end
+
+    local ok_val, val = pcall(function() return res:GetValue() end)
+    if not ok_val or not val then return info end
+
+    info.has_session = true
+    local lib = StaticFindObject("/Script/OnlineSubsystemBlueprints.Default__RedpointOSSv1BlueprintFunctionLibrary")
+    pcall(function()
+        local settings = val.Settings
+        if settings and settings.ForEach then
+            settings:ForEach(function(k, v)
+                local key_name = ""
+                pcall(function() key_name = k:get():ToString() end)
+                local v_str = ""
+                if is_valid(lib) then
+                    pcall(function() v_str = lib:Conv_FOnlineSessionSettingBPToString(v:get()):ToString() end)
+                end
+                if key_name == "SessionTag" then
+                    info.session_tag = v_str
+                elseif key_name == "IsPrivate" then
+                    local ok_b, b = pcall(function() return v:get().Data.AsBool end)
+                    if ok_b and type(b) == "boolean" then
+                        info.is_private = b
+                    elseif v_str:lower():find("true", 1, true) then
+                        info.is_private = true
+                    elseif v_str:lower():find("false", 1, true) then
+                        info.is_private = false
+                    end
+                end
+            end)
+        end
+    end)
+    return info
+end
+
+local function load_variations_from_gs(gs)
+    if not is_valid(gs) then return end
+    local count = 0
+    local function ingest(arr)
+        if not arr then return end
+        local ok_n, n = pcall(function() return arr:GetArrayNum() end)
+        if not ok_n or type(n) ~= "number" then return end
+        for i = 1, n do
+            pcall(function()
+                local item = arr[i]
+                local cls = item.Class_2_122E65BB4F4033C2254DE1B1CBBC67DA
+                local txt = item.ShowText_5_121F4DEB4CBC58F3C3591CA00A436D2B
+                if is_valid(cls) then
+                    local cls_name = cls:GetFullName()
+                    local show_str = txt and txt:ToString() or ""
+                    local sz = SizeMath.parse_size_from_show_text(show_str) or SizeMath.parse_size_from_class_name(cls_name)
+                    if sz then
+                        State.ClassSizeMap[cls_name] = sz
+                        count = count + 1
+                    end
+                end
+            end)
+        end
+    end
+    ingest(gs.SurvivorVariations)
+    ingest(gs.MiniSurvivors)
+    if count > 0 then
+        State.VariationsLoaded = true
+        dlog("Indexed " .. tostring(count) .. " body variations.")
+    end
+end
+
+local function resolve_pawn_size(pawn)
+    if not is_valid(pawn) then return nil, "" end
+    local cls_name = ""
+    local cls = nil
+    local ok_c, c_res = pcall(function() return pawn:GetClass() end)
+    if ok_c and is_valid(c_res) then
+        cls = c_res
+        pcall(function() cls_name = cls:GetFullName() end)
+    end
+
+    local class_size = State.ClassSizeMap[cls_name] or SizeMath.parse_size_from_class_name(cls_name)
+
+    local hh = nil
+    local cdo_hh = nil
+    local mesh_sx = nil
+    local actor_sz = 1.0
+    pcall(function()
+        local cap = pawn.CapsuleComponent or pawn.BodyCapsule
+        if is_valid(cap) then hh = cap.CapsuleHalfHeight end
+    end)
+    if is_valid(cls) then
+        pcall(function()
+            local cdo = (cls.GetDefaultObject and cls:GetDefaultObject()) or cls.ClassDefaultObject
+            if not is_valid(cdo) then
+                local fname = cls:GetFullName()
+                local pkg, cname = fname:match("^[^%s]+%s+([^%.]+)%.(.+)$")
+                if pkg and cname then
+                    cdo = StaticFindObject(pkg .. ".Default__" .. cname)
+                end
+            end
+            if is_valid(cdo) then
+                local cap = cdo.CapsuleComponent or cdo.BodyCapsule
+                if is_valid(cap) then cdo_hh = cap.CapsuleHalfHeight end
+            end
+        end)
+    end
+    pcall(function()
+        local mesh = pawn.Mesh
+        if is_valid(mesh) and mesh.RelativeScale3D then mesh_sx = mesh.RelativeScale3D.X end
+    end)
+    pcall(function()
+        local sc = pawn:GetActorScale3D()
+        if sc and type(sc.Z) == "number" and sc.Z > 0 then actor_sz = sc.Z end
+    end)
+
+    local eff_size
+    if class_size then
+        local cap_ratio = 1.0
+        if hh and cdo_hh and cdo_hh > 1.0 and math.abs(hh - cdo_hh) > 0.5 then
+            cap_ratio = hh / cdo_hh
+        end
+        eff_size = math.floor(class_size * cap_ratio * actor_sz * 100 + 0.5) / 100
+    else
+        eff_size = SizeMath.compute_scale_from_geometry(hh, mesh_sx, actor_sz) or 1.0
+    end
+    return eff_size, cls_name
+end
+
+local function get_player_label(ps, fallback)
+    if is_valid(ps) then
+        local ok_c, cname = pcall(function() return ps.CustomPlayerName:ToString() end)
+        if ok_c and cname and cname ~= "" then return sanitize_label(cname) end
+        local ok_p, pname = pcall(function() return ps:GetPlayerName():ToString() end)
+        if ok_p and pname and pname ~= "" then return sanitize_label(pname) end
+    end
+    return sanitize_label(fallback or "Hider")
+end
+
+local function is_survivor_pawn(pawn)
+    if not is_valid(pawn) then return false end
+    local ok_n, fname = pcall(function() return pawn:GetClass():GetFullName() end)
+    if not ok_n or type(fname) ~= "string" then return false end
+    if fname:find("Hunter", 1, true) then return false end
+    return fname:find("Survivor", 1, true) ~= nil or fname:find("Cube_", 1, true) ~= nil
+end
+
+local function refresh_survivors(gs)
+    local survivors = FindAllOf("BP_FirstPersonCharacter_cLeon_Character_Survivor_C")
+    if survivors then
+        for _, pawn in ipairs(survivors) do
+            if is_valid(pawn) then
+                local ps = nil
+                pcall(function()
+                    if is_valid(pawn.LastMyPlayerState) then
+                        ps = pawn.LastMyPlayerState
+                    elseif is_valid(pawn.PlayerState) then
+                        ps = pawn.PlayerState
+                    end
+                end)
+                local ps_hex = addr_hex(ps)
+                if ps_hex then
+                    local sz, cls_name = resolve_pawn_size(pawn)
+                    if sz then
+                        local mult = SizeMath.resolve_multiplier(sz, Config, cls_name)
+                        State.LastSizeByPS[ps_hex] = {
+                            ps = ps,
+                            size = sz,
+                            mult = mult,
+                            class_name = cls_name,
+                            label = get_player_label(ps, cls_name),
+                        }
+                    end
+                end
+            end
+        end
+    end
+
+    -- Secondary sweep over GameState.PlayerArray for any custom survivor subclass pawns
+    if is_valid(gs) and gs.PlayerArray then
+        pcall(function()
+            local arr = gs.PlayerArray
+            local n = arr:GetArrayNum()
+            for i = 1, n do
+                local ps = arr[i]
+                local ps_hex = addr_hex(ps)
+                if ps_hex and is_valid(ps.PawnPrivate) and is_survivor_pawn(ps.PawnPrivate) then
+                    local sz, cls_name = resolve_pawn_size(ps.PawnPrivate)
+                    if sz then
+                        local mult = SizeMath.resolve_multiplier(sz, Config, cls_name)
+                        State.LastSizeByPS[ps_hex] = {
+                            ps = ps,
+                            size = sz,
+                            mult = mult,
+                            class_name = cls_name,
+                            label = get_player_label(ps, cls_name),
+                        }
+                    end
+                end
+            end
+        end)
+    end
+end
+
+local function push_native_config(enabled_flag)
+    if not State.Native.Loaded then return end
+    local hu_fn = StaticFindObject("/Game/BluePrints/cLeon/BP_FirstPersonCharacter_cLeon_Character_Hunter.BP_FirstPersonCharacter_cLeon_Character_Hunter_C:AddtoViewDatas(Server)")
+    local hu_hex = addr_hex(hu_fn) or "0"
+    local rounding = tostring(Config.rounding or "carry")
+    local min_pts = tonumber(Config.min_points) or 0
+
+    local sig = table.concat({ hu_hex, tostring(enabled_flag), rounding, tostring(min_pts) }, "|")
+    if sig ~= State.LastConfigSig then
+        local payload = string.format(
+            "hu_fn=%s\nps_prop=0\npts_prop=0\nenabled=%d\nrounding=%s\nmin_points=%d\n",
+            hu_hex, enabled_flag, rounding, min_pts
+        )
+        if write_text_file(MOD_ROOT .. "\\runtime\\config.cfg", payload) then
+            pcall(State.Native.Configure)
+            State.LastConfigSig = sig
+            dlog("Pushed native config: " .. sig)
+        end
+    end
+end
+
+local function push_native_multipliers(enabled_flag)
+    if not State.Native.Loaded then return end
+    local lines = {
+        "enabled=" .. tostring(enabled_flag),
+        "round_token=" .. tostring(State.RoundToken),
+    }
+    local keys = {}
+    for ps_hex in pairs(State.LastSizeByPS) do
+        table.insert(keys, ps_hex)
+    end
+    table.sort(keys)
+    for _, ps_hex in ipairs(keys) do
+        local info = State.LastSizeByPS[ps_hex]
+        if is_valid(info.ps) then
+            table.insert(lines, string.format("ps=%s|%.4f|%.4f|%s", ps_hex, info.mult, info.size, info.label))
+        else
+            State.LastSizeByPS[ps_hex] = nil
+        end
+    end
+    local body = table.concat(lines, "\n") .. "\n"
+    if body ~= State.LastMultSig then
+        if write_text_file(MOD_ROOT .. "\\runtime\\multipliers.cfg", body) then
+            pcall(State.Native.SyncMultipliers)
+            State.LastMultSig = body
+        end
+    end
+end
+
+-- HUD Badge (Host / Authority in-match clarity)
+local function destroy_hud()
+    if is_valid(State.Hud.Widget) then
+        pcall(function() State.Hud.Widget:RemoveFromParent() end)
+    end
+    State.Hud.Widget = nil
+    State.Hud.Border = nil
+    State.Hud.Text = nil
+    State.Hud.WorldAddr = nil
+    State.Hud.LastText = ""
+    State.Hud.LastVis = nil
+end
+
+local function ensure_hud(pc, world)
+    local w_addr = addr_hex(world)
+    if State.Hud.WorldAddr ~= w_addr then
+        destroy_hud()
+        State.Hud.WorldAddr = w_addr
+    end
+    if is_valid(State.Hud.Widget) and is_valid(State.Hud.Text) then
+        return true
+    end
+    if not is_valid(pc) or not is_valid(world) then return false end
+
+    local ok = pcall(function()
+        local wbl = StaticFindObject("/Script/UMG.Default__WidgetBlueprintLibrary")
+        local uw_cls = StaticFindObject("/Script/UMG.UserWidget")
+        local canvas_cls = StaticFindObject("/Script/UMG.CanvasPanel")
+        local border_cls = StaticFindObject("/Script/UMG.Border")
+        local text_cls = StaticFindObject("/Script/UMG.TextBlock")
+        if not (is_valid(wbl) and is_valid(uw_cls) and is_valid(canvas_cls) and is_valid(border_cls) and is_valid(text_cls)) then
+            return
+        end
+
+        local uw = wbl:Create(world, uw_cls, pc)
+        if not is_valid(uw) or not is_valid(uw.WidgetTree) then return end
+
+        local root = StaticConstructObject(canvas_cls, uw.WidgetTree)
+        local border = StaticConstructObject(border_cls, uw.WidgetTree)
+        local txt = StaticConstructObject(text_cls, uw.WidgetTree)
+        if not (is_valid(root) and is_valid(border) and is_valid(txt)) then return end
+
+        uw.WidgetTree.RootWidget = root
+        border:SetBrushColor({ R = 0.04, G = 0.06, B = 0.10, A = 0.76 })
+        border:SetPadding({ Left = 12, Top = 6, Right = 12, Bottom = 6 })
+        border:SetContent(txt)
+
+        local slot = root:AddChildToCanvas(border)
+        if is_valid(slot) then
+            slot:SetAutoSize(true)
+            slot:SetPosition({ X = Config.hud_offset_x or 24, Y = Config.hud_offset_y or 22 })
+        end
+
+        uw:AddToViewport(45)
+        State.Hud.Widget = uw
+        State.Hud.Border = border
+        State.Hud.Text = txt
+        log("HUD badge widget created.")
+    end)
+    return ok and is_valid(State.Hud.Widget)
+end
+
+local function update_hud(gs, pc, world, phase, active)
+    if not Config.show_hud_badge or not is_valid(gs) or not is_valid(pc) then
+        if is_valid(State.Hud.Widget) then
+            pcall(function() State.Hud.Widget:SetVisibility(2) end) -- Collapsed
+        end
+        return
+    end
+
+    local has_auth = check_has_authority(gs)
+    if not has_auth then
+        if is_valid(State.Hud.Widget) then
+            pcall(function() State.Hud.Widget:SetVisibility(2) end)
+        end
+        return
+    end
+
+    -- Show during Hide(1), Search(2), Result(3); hide in lobby waiting/pre-start unless actively testing
+    local should_show = (phase == 1 or phase == 2 or phase == 3)
+    if not should_show then
+        if is_valid(State.Hud.Widget) then
+            pcall(function() State.Hud.Widget:SetVisibility(2) end)
+        end
+        return
+    end
+
+    if not ensure_hud(pc, world) then return end
+    pcall(function() State.Hud.Widget:SetVisibility(3) end) -- HitTestInvisible
+
+    local text_str = ""
+    local col = { R = 0.90, G = 0.95, B = 1.0, A = 1.0 }
+
+    if not active then
+        text_str = string.format("SizeScore: OFF (%s)", tostring(State.PolicyReason))
+        col = { R = 0.85, G = 0.45, B = 0.45, A = 1.0 }
+    else
+        local my_pawn = nil
+        pcall(function() my_pawn = pc.Pawn end)
+        local my_ps_hex = addr_hex(pc.PlayerState)
+        local info = my_ps_hex and State.LastSizeByPS[my_ps_hex] or nil
+        if is_valid(my_pawn) and is_survivor_pawn(my_pawn) and info then
+            text_str = string.format("Size x%.2g  |  Score x%.2g", info.size, info.mult)
+            if info.mult < 0.99 then
+                col = { R = 0.35, G = 0.95, B = 0.45, A = 1.0 }
+            elseif info.mult > 1.01 then
+                col = { R = 1.0, G = 0.72, B = 0.22, A = 1.0 }
+            else
+                col = { R = 0.92, G = 0.96, B = 1.0, A = 1.0 }
+            end
+        else
+            local count = 0
+            for _ in pairs(State.LastSizeByPS) do count = count + 1 end
+            text_str = string.format("SizeScore: ON (%d hiders)", count)
+            col = { R = 0.45, G = 0.85, B = 1.0, A = 1.0 }
+        end
+    end
+
+    if text_str ~= State.Hud.LastText then
+        State.Hud.LastText = text_str
+        pcall(function()
+            State.Hud.Text:SetText(FText(text_str))
+            State.Hud.Text:SetColorAndOpacity({ SpecifiedColor = col, ColorUseRule = 0 })
+        end)
+    end
+end
+
+-- Core state synchronization (runs on GameThread)
+local function sync_state(force)
+    local world = nil
+    local pc = get_local_pc()
+    if is_valid(pc) then
+        pcall(function() world = pc:GetWorld() end)
+    end
+    if not is_valid(world) then
+        world = FindFirstOf("World")
+    end
+
+    local gs = get_game_state()
+    if not is_valid(gs) then
+        if State.LastConfigSig ~= "" then
+            push_native_config(0)
+            push_native_multipliers(0)
+        end
+        update_hud(nil, pc, world, -1, false)
+        return
+    end
+
+    local w_addr = addr_hex(world)
+    if w_addr and w_addr ~= State.LastWorldAddr then
+        State.LastWorldAddr = w_addr
+        State.RoundToken = State.RoundToken + 1
+        State.FallbackCarry = {}
+        State.LastSizeByPS = {}
+        State.VariationsLoaded = false
+    end
+
+    if not State.VariationsLoaded or force then
+        load_variations_from_gs(gs)
+    end
+
+    local phase = -1
+    local mode = -1
+    pcall(function() phase = gs.MainGamePhase end)
+    pcall(function() mode = gs.GameMode end)
+
+    if phase == 2 and State.LastMainPhase ~= 2 then
+        State.RoundToken = State.RoundToken + 1
+        State.FallbackCarry = {}
+    end
+    State.LastMainPhase = phase
+
+    local has_auth = check_has_authority(gs)
+    local session_info = read_session_info()
+    local runtime_cfg = {}
+    for k, v in pairs(Config) do runtime_cfg[k] = v end
+    runtime_cfg.enabled = (Config.enabled ~= false) and State.RuntimeEnabled
+
+    local allowed, reason = SizeMath.evaluate_session_policy(session_info, has_auth, runtime_cfg)
+    State.PolicyAllowed = allowed
+    State.PolicyReason = reason
+    if reason ~= State.LastPolicyLog then
+        State.LastPolicyLog = reason
+        log("Policy state: allowed=" .. tostring(allowed) .. " reason=" .. tostring(reason))
+    end
+
+    refresh_survivors(gs)
+
+    local mode_valid = (mode == 0 or mode == 1 or mode == 3 or mode == 4)
+    local active = allowed and (phase == 2) and mode_valid
+    local enabled_flag = active and 1 or 0
+
+    push_native_config(enabled_flag)
+    push_native_multipliers(enabled_flag)
+    update_hud(gs, pc, world, phase, allowed)
+end
+
+-- Degraded fallback ONLY if native DLL could not load
+local function register_degraded_post_hook()
+    if State.Hooked.DegradedPost then return end
+    local path = "/Game/BluePrints/cLeon/BP_FirstPersonCharacter_cLeon_Character_Hunter.BP_FirstPersonCharacter_cLeon_Character_Hunter_C:AddtoViewDatas(Server)"
+    if not is_valid(StaticFindObject(path)) then return end
+    local ok = pcall(function()
+        RegisterHook(path, function(self, PlayerStates, Points)
+            if not State.DegradedMode or not State.RuntimeEnabled then return end
+            local gs = get_game_state()
+            if not gs or not check_has_authority(gs) or not State.PolicyAllowed then return end
+            if gs.MainGamePhase ~= 2 then return end
+
+            local ps_arr = PlayerStates:get()
+            local pt_arr = Points:get()
+            local n = math.min(ps_arr:GetArrayNum(), pt_arr:GetArrayNum())
+            local look = gs.LookState
+            if not look then return end
+
+            for i = 1, n do
+                local ps = ps_arr[i]
+                local base_pts = pt_arr[i]
+                local ps_hex = addr_hex(ps)
+                local info = ps_hex and State.LastSizeByPS[ps_hex] or nil
+                if ps_hex and info and type(base_pts) == "number" and base_pts > 0 then
+                    local carry = State.FallbackCarry[ps_hex] or 0.0
+                    local scaled, nc = SizeMath.scale_points(base_pts, info.mult, carry, Config.rounding, Config.min_points)
+                    State.FallbackCarry[ps_hex] = nc
+                    local delta = scaled - base_pts
+                    if delta ~= 0 then
+                        local cur = 0
+                        pcall(function()
+                            local found = look:Find(ps)
+                            if found and found:IsValid() then cur = found:get() end
+                        end)
+                        local adjusted = math.max(0, cur + delta)
+                        pcall(function() look:Add(ps, adjusted) end)
+                    end
+                end
+            end
+        end)
+    end)
+    if ok then
+        State.Hooked.DegradedPost = true
+        log("Registered degraded LookState post-hook fallback.")
+    end
+end
+
+local function install_lifecycle_hooks()
+    local hooks = {
+        { id = "ClientRestart", path = "/Script/Engine.PlayerController:ClientRestart" },
+        { id = "ShowRoundWidget", path = "/Game/BluePrints/cLeon/BP_GameState_cLeon.BP_GameState_cLeon_C:ShowRoundWidget" },
+        { id = "TeamModePhaseChange", path = "/Game/BluePrints/cLeon/BP_GameState_cLeon.BP_GameState_cLeon_C:TeamModePhaseChange" },
+    }
+    for _, h in ipairs(hooks) do
+        if not State.Hooked[h.id] and is_valid(StaticFindObject(h.path)) then
+            local ok = pcall(function()
+                RegisterHook(h.path, function()
+                    ExecuteWithDelay(100, function()
+                        ExecuteInGameThread(function() sync_state(true) end)
+                    end)
+                end)
+            end)
+            if ok then State.Hooked[h.id] = true end
+        end
+    end
+
+    if not State.Hooked.NotifySurvivor then
+        State.Hooked.NotifySurvivor = true
+        pcall(function()
+            NotifyOnNewObject("/Game/BluePrints/cLeon/BP_FirstPersonCharacter_cLeon_Character_Survivor.BP_FirstPersonCharacter_cLeon_Character_Survivor_C", function()
+                ExecuteWithDelay(120, function()
+                    ExecuteInGameThread(function() sync_state(true) end)
+                end)
+            end)
+        end)
+    end
+
+    if State.DegradedMode then
+        register_degraded_post_hook()
+    end
+end
+
+local function toggle_runtime()
+    State.RuntimeEnabled = not State.RuntimeEnabled
+    log("Runtime scaling toggled -> " .. tostring(State.RuntimeEnabled))
+    sync_state(true)
+end
+
+local function register_controls()
+    if not State.HotkeyBound and Config.hotkey_toggle and type(Config.hotkey_toggle) == "string" and Key then
+        local key_enum = Key[Config.hotkey_toggle]
+        if key_enum then
+            local ok = pcall(function()
+                RegisterKeyBind(key_enum, function()
+                    ExecuteInGameThread(toggle_runtime)
+                end)
+            end)
+            if ok then
+                State.HotkeyBound = true
+                log("Bound hotkey " .. Config.hotkey_toggle .. " to toggle SizeScoreMod.")
+            end
+        end
+    end
+
+    pcall(function()
+        RegisterConsoleCommandHandler("sizescore", function(full_cmd, args, output_dev)
+            local function reply(msg)
+                log(msg)
+                pcall(function()
+                    if output_dev and output_dev.Log then output_dev:Log(msg) end
+                end)
+            end
+            local sub = args and args[1] and tostring(args[1]):lower() or "status"
+            if sub == "toggle" then
+                ExecuteInGameThread(toggle_runtime)
+                reply("SizeScoreMod toggled: " .. tostring(not State.RuntimeEnabled))
+                return true
+            elseif sub == "reload" then
+                load_config()
+                ExecuteInGameThread(function() sync_state(true) end)
+                reply("SizeScoreMod config reloaded.")
+                return true
+            elseif sub == "reset" then
+                ExecuteInGameThread(function()
+                    State.RoundToken = State.RoundToken + 1
+                    State.FallbackCarry = {}
+                    if State.Native.Loaded then pcall(State.Native.ResetStats) end
+                    sync_state(true)
+                end)
+                reply("SizeScoreMod round stats/carries reset.")
+                return true
+            else
+                ExecuteInGameThread(function()
+                    sync_state(true)
+                    if State.Native.Loaded then pcall(State.Native.WriteStats) end
+                    reply(string.format("mode=%s allowed=%s (%s) round=%d",
+                        State.DegradedMode and "degraded-posthook" or "native-prehook",
+                        tostring(State.PolicyAllowed), tostring(State.PolicyReason), State.RoundToken))
+                    for ps_hex, info in pairs(State.LastSizeByPS) do
+                        reply(string.format("  ps=%s name=%s size=%.2f mult=%.2f", ps_hex, info.label, info.size, info.mult))
+                    end
+                    local sf = io.open(MOD_ROOT .. "\\runtime\\stats.txt", "r")
+                    if sf then
+                        for line in sf:lines() do reply("  [native] " .. line) end
+                        sf:close()
+                    end
+                end)
+                return true
+            end
+        end)
+    end)
+end
+
+local function refresh_loop()
+    ExecuteInGameThread(function()
+        install_lifecycle_hooks()
+        sync_state(false)
+        if State.Native.Loaded then
+            pcall(State.Native.WriteStats)
+        end
+    end)
+    ExecuteWithDelay(250, refresh_loop)
+end
+
+init_native_hook()
+register_controls()
+
+ExecuteWithDelay(1000, function()
+    if not State.LoopRunning then
+        State.LoopRunning = true
+        refresh_loop()
+    end
+end)
+
+log("SizeScoreMod initialized (root=" .. MOD_ROOT .. ").")

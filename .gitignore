@@ -1,0 +1,17 @@
+# Build artifacts & intermediate MSVC outputs
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+
+# Runtime IPC state written by the game
+Mod/SizeScoreMod/runtime/
+
+# Python / OS / Editor caches
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+.vs/
+*.user
