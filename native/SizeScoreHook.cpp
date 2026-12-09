@@ -562,6 +562,22 @@ static bool check_game_thread_seh(FnIsInGameThread fn, bool* out_in_game_thread)
     }
 }
 
+static int check_target_frame_node_seh(const uint64_t* q, uint64_t hunter_fn, const char** out_err_msg) {
+    __try {
+        if (!is_valid_mem(q, FFRAME_MIN_BYTES, false)) {
+            *out_err_msg = "fframe_unreadable";
+            return FRAME_STATUS_ERR_FRAME_MEM;
+        }
+        if (q[FFRAME_OFF_NODE] != hunter_fn) {
+            return FRAME_STATUS_SKIP;
+        }
+        return FRAME_STATUS_OK;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out_err_msg = "seh_exception";
+        return FRAME_STATUS_ERR_SEH_FAULT;
+    }
+}
+
 static int process_frame_core(void* ctx, uint64_t* q, void* res) {
     (void)res;
 
@@ -571,6 +587,20 @@ static int process_frame_core(void* ctx, uint64_t* q, void* res) {
     ReleaseSRWLockShared(&g_lock);
 
     if (!cfg.enabled || !cfg.hunter_fn) return FRAME_STATUS_SKIP;
+
+    // Filter unrelated Blueprint calls before enforcing GameThread: UE5 worker
+    // threads (e.g. AnimBP / TaskGraph) can execute other UFunctions via
+    // ProcessLocalScriptFunction while AddtoViewDatas(Server) runs on GameThread.
+    const char* err_msg = nullptr;
+    int node_status = check_target_frame_node_seh(q, cfg.hunter_fn, &err_msg);
+    if (node_status < 0) {
+        InterlockedIncrement(&g_abi_errors);
+        set_abi_status(err_msg ? err_msg : "frame_abi_error", 0, true);
+        return node_status;
+    }
+    if (node_status != FRAME_STATUS_OK) {
+        return node_status;
+    }
 
     if (g_is_in_game_thread) {
         bool in_gt = false;
@@ -583,7 +613,6 @@ static int process_frame_core(void* ctx, uint64_t* q, void* res) {
 
     FScriptArray* ps_arr = nullptr;
     FScriptArray* pts_arr = nullptr;
-    const char* err_msg = nullptr;
 
     int status = extract_and_validate_frame_seh(ctx, q, cfg, &ps_arr, &pts_arr, &err_msg);
 

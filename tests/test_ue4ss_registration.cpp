@@ -162,7 +162,20 @@ int wmain(int argc, wchar_t** argv) {
         assert(invoke_cb(fake_hunter, &frame, nullptr) == 0);
         assert(pts_items[0] == 22);
 
-        // Non-GameThread callback must fail closed without mutating points
+        // Unrelated worker-thread UFunction callbacks must be skipped without tripping ABI error
+        MockFFrame other_frame;
+        memset(&other_frame, 0, sizeof(other_frame));
+        other_frame.slots[2] = (uint64_t)(uintptr_t)fake_code;
+        other_frame.slots[3] = (uint64_t)(uintptr_t)fake_hunter;
+        set_gt(0);
+        assert(invoke_cb(fake_hunter, &other_frame, nullptr) == 0);
+        assert(cmd_stats(nullptr) == 0);
+        read_file_str(stats_path, stats_buf, sizeof(stats_buf));
+        assert(strstr(stats_buf, "abi_ok=1") != nullptr);
+        assert(strstr(stats_buf, "abi_errors=0") != nullptr);
+        assert(strstr(stats_buf, "restart_required=0") != nullptr);
+
+        // Non-GameThread callback for target Hunter function must fail closed without mutating points
         set_gt(0);
         pts_items[0] = 45;
         assert(invoke_cb(fake_hunter, &frame, nullptr) == 0);

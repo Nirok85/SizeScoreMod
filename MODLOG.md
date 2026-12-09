@@ -56,3 +56,13 @@ Authoritative current audit report: `FULL_AUDIT.txt` (historical snapshots: `AUD
   - Artifact hashes:
     - `source_sha256=702189eca90536daa0b6a1e948ebdeeb87e1585eb83a771d01c7fb90b528ef61`
     - `dll_sha256=7f6974774b6b222d867b666b8caba370fde3420c96223de183a53209281c6b4f`
+
+## 2026-12-09 — Live Game Verification & Pre-Hook Thread Filter Fix (`v1.0.1`)
+- **Live bug discovered in UE 5.6**: when `enabled=1`, unrelated engine/AnimBP Blueprint calls executing on worker threads hit `RegisterProcessLocalScriptFunctionPreCallback` and tripped `IsInGameThread()` (`non_game_thread_callback`, latching `restart_required=1`) before `process_frame_core` filtered out non-target `UFunction*` nodes.
+- **Fix (`native/SizeScoreHook.cpp`, `tests/test_ue4ss_registration.cpp`)**: added `check_target_frame_node_seh()` at the top of `process_frame_core()` to check `q[FFRAME_OFF_NODE] == cfg.hunter_fn` first and return `FRAME_STATUS_SKIP` for unrelated UFunctions, enforcing `IsInGameThread()` strictly on the target `Hunter:AddtoViewDatas(Server)` invocation; added regression check in `tests/test_ue4ss_registration.cpp`.
+- **Re-verified offline + live in-game (`PenguinHotel-Win64-Shipping.exe`, `cLeon_game?listen`)**:
+  - Offline suite (`python tests/run_tests.py`): `SizeMath checks=119 failures=0`, `MainIntegration checks=34 failures=0`, `Native hook C++ checks PASSED (13 scenarios)`, `UE4SS registration C++ checks PASSED (4 modes)`, `REAL UE4SS.dll PE EXPORTS OK`, `DLL source & manifest SHA-256 OK`, `INSTALLER TESTS PASSED (5 scenarios)`.
+  - Live game run (`cLeon_game?listen`, UE 5.6 / UE4SS `4.0.0.0`): `hook_registered=1`, `abi_ok=1`, `abi_errors=0`, `restart_required=0`, `game_thread_guard=1`, `outparam_mode=1`, `0.5x -> 22, 23`, `1.5x -> 67, 68, 45` (`TeamBattle`), `1.7x -> 76, 77`, `AddToViewDataForce(+500) -> 500` (`LookState=878`, `SyncRankning(Client)=[878]`), `GameMode=2 -> IDLE (Mode N/A)`, `1.4x` variation + `sizescore toggle/reload/status` verified live (`1296x759` HUD captures inspected).
+- **Updated artifact hashes (`v1.0.1`)**:
+  - `source_sha256=c8c5788939c298fa2b8ca405b449453da32f4b5d7eb462821da118ade1bc20b5`
+  - `dll_sha256=dcdfa582bea2af58e73d79b96793ef78325f11c54485aa57fdc9577f6e5ce697`
