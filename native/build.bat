@@ -41,19 +41,51 @@ if errorlevel 1 exit /b 1
 
 :compile
 set "SIZESCORE_SOURCE=%~dp0SizeScoreHook.cpp"
+set "SIZESCORE_BUILD_SCRIPT=%~f0"
+set "SIZESCORE_BUILD_DIR=%~dp0build"
+if not exist "%SIZESCORE_BUILD_DIR%" mkdir "%SIZESCORE_BUILD_DIR%"
+
+rem Freshness hashes (L4): source hash keeps the historical CRLF->LF normalization
+rem so tests/run_tests.py keeps matching; build-script hash makes flag/toolset
+rem changes visible to the installer and to stats.txt.
 set "SOURCE_SHA256="
-for /f %%H in ('powershell.exe -NoProfile -Command "$source = [IO.File]::ReadAllText($env:SIZESCORE_SOURCE) -replace '\r\n?', [string][char]10; $bytes = [Text.Encoding]::UTF8.GetBytes($source); [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($bytes)).Replace('-', '').ToLowerInvariant()"') do set "SOURCE_SHA256=%%H"
+set "SCRIPT_SHA256="
+for /f "usebackq tokens=1,2" %%A in (`powershell.exe -NoProfile -Command "$norm = { param($p) $t = [IO.File]::ReadAllText($p) -replace '\r\n?', [string][char]10; [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($t))).Replace('-','').ToLowerInvariant() }; '{0} {1}' -f (& $norm $env:SIZESCORE_SOURCE), (& $norm $env:SIZESCORE_BUILD_SCRIPT)"`) do (
+    set "SOURCE_SHA256=%%A"
+    set "SCRIPT_SHA256=%%B"
+)
 if not defined SOURCE_SHA256 (
     echo ERROR: Could not hash SizeScoreHook.cpp.
     exit /b 1
 )
+if not defined SCRIPT_SHA256 (
+    echo ERROR: Could not hash native\build.bat.
+    exit /b 1
+)
 if not exist "%~dp0..\Mod\SizeScoreMod\bin" mkdir "%~dp0..\Mod\SizeScoreMod\bin"
-cl.exe /nologo /O2 /W4 /MD /LD /EHsc /DSIZESCORE_SOURCE_SHA256=\"%SOURCE_SHA256%\" "%SIZESCORE_SOURCE%" /Fo:"%~dp0SizeScoreHook.obj" /Fe:"%~dp0..\Mod\SizeScoreMod\bin\SizeScoreHook.dll" version.lib /link /IMPLIB:"%~dp0SizeScoreHook.lib"
+
+rem /Zi + /DEBUG + /PDB emit a PDB for crash analysis; /guard:cf enables Control
+rem Flow Guard in the image; /Brepro asks for reproducible PE output. NOTE:
+rem with /DEBUG the linker still writes a per-link PDB signature into the debug
+rem directory, so byte-identical rebuilds are only verified for builds without
+rem /DEBUG (the freshness identity comes from the source/script SHA-256 hashes,
+rem which are always deterministic). /W4 stays warning-clean; /WX is
+rem intentionally not enabled so a newer toolset cannot break release builds.
+cl.exe /nologo /O2 /W4 /MD /LD /EHsc /Zi /guard:cf /Brepro ^
+    /Fd:"%SIZESCORE_BUILD_DIR%\SizeScoreHook.pdb" ^
+    /DSIZESCORE_SOURCE_SHA256=\"%SOURCE_SHA256%\" ^
+    /DSIZESCORE_BUILD_SCRIPT_SHA256=\"%SCRIPT_SHA256%\" ^
+    "%SIZESCORE_SOURCE%" ^
+    /Fo:"%SIZESCORE_BUILD_DIR%\SizeScoreHook.obj" ^
+    /Fe:"%~dp0..\Mod\SizeScoreMod\bin\SizeScoreHook.dll" ^
+    version.lib ^
+    /link /DEBUG /PDB:"%SIZESCORE_BUILD_DIR%\SizeScoreHook.pdb" /Guard:CF /Brepro ^
+    /IMPLIB:"%SIZESCORE_BUILD_DIR%\SizeScoreHook.lib"
 set ERR=%errorlevel%
-del /q "%~dp0SizeScoreHook.obj" "%~dp0SizeScoreHook.lib" "%~dp0SizeScoreHook.exp" 2>nul
+del /q "%SIZESCORE_BUILD_DIR%\SizeScoreHook.obj" "%SIZESCORE_BUILD_DIR%\SizeScoreHook.lib" "%SIZESCORE_BUILD_DIR%\SizeScoreHook.exp" 2>nul
 if not "%ERR%"=="0" exit /b %ERR%
 
 set "SIZESCORE_DLL=%~dp0..\Mod\SizeScoreMod\bin\SizeScoreHook.dll"
 set "SIZESCORE_MANIFEST=%~dp0..\Mod\SizeScoreMod\bin\SizeScoreHook.sha256"
-powershell.exe -NoProfile -Command "$dllBytes = [IO.File]::ReadAllBytes($env:SIZESCORE_DLL); $dllHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($dllBytes)).Replace('-', '').ToLowerInvariant(); $content = \"dll_sha256=$dllHash`nsource_sha256=%SOURCE_SHA256%`n\"; [IO.File]::WriteAllText($env:SIZESCORE_MANIFEST, $content, (New-Object System.Text.UTF8Encoding($false)))"
+powershell.exe -NoProfile -Command "$dllBytes = [IO.File]::ReadAllBytes($env:SIZESCORE_DLL); $dllHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($dllBytes)).Replace('-', '').ToLowerInvariant(); $content = \"dll_sha256=$dllHash`nsource_sha256=$env:SOURCE_SHA256`nbuild_script_sha256=$env:SCRIPT_SHA256`n\"; [IO.File]::WriteAllText($env:SIZESCORE_MANIFEST, $content, (New-Object System.Text.UTF8Encoding($false)))"
 exit /b %errorlevel%
