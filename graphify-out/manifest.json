@@ -12,9 +12,9 @@
     "semantic_hash": ""
   },
   "Mod/SizeScoreMod/Scripts/main.lua": {
-    "mtime": 1796841588.9254074,
-    "seen": 1796841932.7638648,
-    "ast_hash": "b770e1ff67e1a1c0b5ca64c206fe01cc",
+    "mtime": 1796844936.7959046,
+    "seen": 1796845094.6883426,
+    "ast_hash": "019d13a07cddbd7ecaf26965b74c40ab",
     "semantic_hash": ""
   },
   "Mod/SizeScoreMod/Scripts/size_math.lua": {
@@ -48,9 +48,9 @@
     "semantic_hash": ""
   },
   "MODLOG.md": {
-    "mtime": 1796841900.566682,
-    "seen": 1796841932.7638884,
-    "ast_hash": "692020952184d3f3763939bc174183d0",
+    "mtime": 1796844958.3547654,
+    "seen": 1796845094.6883671,
+    "ast_hash": "b22bb9cd8564a7ca55d4fd734ec19bd2",
     "semantic_hash": ""
   },
   "Mod/SizeScoreMod/enabled.txt": {
@@ -60,9 +60,9 @@
     "semantic_hash": "68b329da9893e34099c7d8ad5cb9c940"
   },
   "README.md": {
-    "mtime": 1796841903.610325,
-    "seen": 1796841932.7638917,
-    "ast_hash": "7c8c96f5f0a8458815a99093ae79a2a5",
+    "mtime": 1796844952.9498208,
+    "seen": 1796845094.6883705,
+    "ast_hash": "334c7a80128576c0c73920e3391e7ebd",
     "semantic_hash": ""
   },
   "tests/requirements.txt": {
@@ -120,9 +120,9 @@
     "semantic_hash": ""
   },
   "CHANGELOG.md": {
-    "mtime": 1796841896.7320685,
-    "seen": 1796841932.7638853,
-    "ast_hash": "5e1ae796a6a43ff1f29debaf7fa466a7",
+    "mtime": 1796844944.101407,
+    "seen": 1796845094.688364,
+    "ast_hash": "d02013281da1d3d79f02550e573e507d",
     "semantic_hash": ""
   }
 }
