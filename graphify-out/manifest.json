@@ -1,0 +1,82 @@
+{
+  "Install-SizeScoreMod.ps1": {
+    "mtime": 1796813738.9031792,
+    "seen": 1796815727.9752076,
+    "ast_hash": "84390b74235a357fb454d9fcb9aee6dc",
+    "semantic_hash": "84390b74235a357fb454d9fcb9aee6dc",
+    "ast_empty": true
+  },
+  "Mod/SizeScoreMod/Scripts/config.lua": {
+    "mtime": 1796814824.3506942,
+    "seen": 1796815727.9752145,
+    "ast_hash": "1f14400425cd9635fcea8d5d90717553",
+    "semantic_hash": "1f14400425cd9635fcea8d5d90717553",
+    "ast_empty": true
+  },
+  "Mod/SizeScoreMod/Scripts/main.lua": {
+    "mtime": 1796814920.7474327,
+    "seen": 1796815727.9752178,
+    "ast_hash": "6c3f003bdcee64595df7b582abd08a9c",
+    "semantic_hash": "6c3f003bdcee64595df7b582abd08a9c",
+    "ast_empty": true
+  },
+  "Mod/SizeScoreMod/Scripts/size_math.lua": {
+    "mtime": 1796814824.4109087,
+    "seen": 1796815727.9752195,
+    "ast_hash": "b5e76969b1d6c9b7940cdfcd1c392650",
+    "semantic_hash": "b5e76969b1d6c9b7940cdfcd1c392650",
+    "ast_empty": true
+  },
+  "native/SizeScoreHook.cpp": {
+    "mtime": 1796814867.2821915,
+    "seen": 1796815727.9752212,
+    "ast_hash": "33448824b707a261d10da0e9f4ba07a7",
+    "semantic_hash": "33448824b707a261d10da0e9f4ba07a7",
+    "ast_empty": true
+  },
+  "tests/run_tests.py": {
+    "mtime": 1796814990.4628887,
+    "seen": 1796815727.9752226,
+    "ast_hash": "55a2a3dcafef85c9172635122b63e76a",
+    "semantic_hash": "55a2a3dcafef85c9172635122b63e76a",
+    "ast_empty": true
+  },
+  "tests/test_native_hook.cpp": {
+    "mtime": 1796814964.8231485,
+    "seen": 1796815727.975224,
+    "ast_hash": "956d9bbaf56dc626a595ab233f14d36a",
+    "semantic_hash": "956d9bbaf56dc626a595ab233f14d36a",
+    "ast_empty": true
+  },
+  "tests/test_size_math.lua": {
+    "mtime": 1796814964.791051,
+    "seen": 1796815727.975225,
+    "ast_hash": "fc7e6f824e8ea9efd37e98a56e655306",
+    "semantic_hash": "fc7e6f824e8ea9efd37e98a56e655306",
+    "ast_empty": true
+  },
+  "MODLOG.md": {
+    "mtime": 1796815015.990226,
+    "seen": 1796815727.9752264,
+    "ast_hash": "3b45ae67ecdb4e7dee63269ae64d9f83",
+    "semantic_hash": "3b45ae67ecdb4e7dee63269ae64d9f83"
+  },
+  "Mod/SizeScoreMod/enabled.txt": {
+    "mtime": 1796813658.658514,
+    "seen": 1796815727.97558,
+    "ast_hash": "68b329da9893e34099c7d8ad5cb9c940",
+    "semantic_hash": "68b329da9893e34099c7d8ad5cb9c940"
+  },
+  "README.md": {
+    "mtime": 1796815015.9392915,
+    "seen": 1796815727.9758208,
+    "ast_hash": "0928dab8e03075d34d23cb19786a57f2",
+    "semantic_hash": "0928dab8e03075d34d23cb19786a57f2"
+  },
+  "tests/requirements.txt": {
+    "mtime": 1796814964.7584984,
+    "seen": 1796815727.976046,
+    "ast_hash": "01e15dbe054ef1841c8921560a1131ee",
+    "semantic_hash": "01e15dbe054ef1841c8921560a1131ee"
+  }
+}

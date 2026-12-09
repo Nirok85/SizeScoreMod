@@ -1,0 +1,12 @@
+{
+  "0": "Native Hook Core and Frame Parser",
+  "1": "UE4SS Lua Runtime and HUD",
+  "2": "Documentation Policy and Test Harness",
+  "3": "Native Multiplier State and IPC",
+  "4": "Frame Validation Status Codes",
+  "5": "Pure Size Math and Policy",
+  "6": "UE4SS ABI and DLL Entry",
+  "7": "Native Point Event Buffer",
+  "8": "Native Rounding Mode Enum",
+  "9": "Test Mock ScriptArray Struct"
+}
