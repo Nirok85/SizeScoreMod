@@ -144,6 +144,9 @@ assert_eq(SizeMath.classify_popup_tier(67), "orange", "67 -> orange")
 
 -- 7. Multiplayer session safety policy (fail-closed!)
 local policy_cfg = { enabled = true, require_private_lobby = true, respect_no_mods_tag = true, allow_offline_solo = true }
+local policy_no_solo = { enabled = true, require_private_lobby = true, respect_no_mods_tag = true, allow_offline_solo = false }
+local policy_lan = { enabled = true, require_private_lobby = true, respect_no_mods_tag = true,
+                     allow_offline_solo = true, allow_lan_without_session = true }
 local p_ok, p_reason
 
 p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "active", has_session = true, settings_complete = true, is_private = false, session_tag = "SearchTag_36" }, true, policy_cfg)
@@ -158,21 +161,26 @@ p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "active", has_sessio
 assert_eq(p_ok, false, "block missing SessionTag")
 assert_eq(p_reason, "session_tag_unknown_blocked", "missing SessionTag reason")
 
+-- H2: an EMPTY session tag is an unknown tag (a failed conversion must fail closed)
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "active", has_session = true, settings_complete = true, is_private = true, session_tag = "" }, true, policy_cfg)
+assert_eq(p_ok, false, "block empty SessionTag")
+assert_eq(p_reason, "session_tag_unknown_blocked", "empty SessionTag reason")
+
 p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "active", has_session = true, settings_complete = true, is_private = true, session_tag = "SearchTag_37" }, true, policy_cfg)
 assert_eq(p_ok, false, "block no-mods SearchTag_37")
 assert_eq(p_reason, "search_tag_37_no_mods", "tag 37 reason")
 
-p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_subsystem", has_session = false, player_count = 1 }, true, policy_cfg)
-assert_eq(p_ok, false, "block no_subsystem")
-assert_eq(p_reason, "session_inspect_failed", "no_subsystem reason")
-
-p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "read_error", has_session = false, player_count = 1 }, true, policy_cfg)
-assert_eq(p_ok, false, "block read_error")
-assert_eq(p_reason, "session_inspect_failed", "read_error reason")
+-- C1: every inspection failure reports its precise reason (not a generic string)
+for _, state_name in ipairs({ "no_subsystem", "get_value_failed", "settings_missing", "settings_empty",
+                              "settings_iter_failed", "read_error" }) do
+    p_ok, p_reason = SizeMath.evaluate_session_policy({ state = state_name, has_session = true, player_count = 1 }, true, policy_cfg)
+    assert_eq(p_ok, false, "block " .. state_name)
+    assert_eq(p_reason, state_name, state_name .. " reason preserved")
+end
 
 p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "active", has_session = true, settings_complete = false, is_private = true, session_tag = "SearchTag_36" }, true, policy_cfg)
 assert_eq(p_ok, false, "block incomplete settings")
-assert_eq(p_reason, "session_inspect_failed", "incomplete settings reason")
+assert_eq(p_reason, "settings_iter_failed", "incomplete settings reason")
 
 p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 2 }, true, policy_cfg)
 assert_eq(p_ok, false, "block multi-player without session")
@@ -189,20 +197,56 @@ p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "active", has_sessio
 assert_eq(p_ok, false, "clients do not scale")
 assert_eq(p_reason, "not_authority", "client authority check")
 
-p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 1 }, true, policy_cfg)
-assert_eq(p_ok, true, "allow solo offline listen host")
-local policy_no_solo = { enabled = true, require_private_lobby = true, respect_no_mods_tag = true, allow_offline_solo = false }
-p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 1 }, true, policy_no_solo)
-assert_eq(p_ok, false, "block solo when allow_offline_solo=false")
+-- M3 (behaviour change): with no session object, offline play is only allowed when
+-- the net mode is Standalone (NM_Standalone == 0), or when the net mode is unknown
+-- (this game does not expose it to Lua) AND an online session was never observed in
+-- this world AND "no session" was seen on >= 3 consecutive refreshes.
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 1, net_mode = 0 }, true, policy_cfg)
+assert_eq(p_ok, true, "allow standalone solo offline")
+assert_eq(p_reason, "offline_local_authority", "standalone offline reason")
 
-p_ok, p_reason = SizeMath.evaluate_session_policy(
-    { state = "active", has_session = true, settings_complete = true, is_private = true,
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 1, net_mode = 1 }, true, policy_cfg)
+assert_eq(p_ok, false, "block non-standalone solo without session")
+assert_eq(p_reason, "unverified_multiplayer_session", "non-standalone reason")
+
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 1 }, true, policy_cfg)
+assert_eq(p_ok, false, "unknown net mode: first no-session refresh is not offline")
+assert_eq(p_reason, "session_unverified_offline", "unknown net mode unstable reason")
+
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 1,
+      no_session_streak = 2 }, true, policy_cfg)
+assert_eq(p_ok, false, "unknown net mode: 2 absent refreshes still blocked")
+assert_eq(p_reason, "session_unverified_offline", "unknown net mode streak 2 reason")
+
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 1,
+      no_session_streak = 3, saw_session = false }, true, policy_cfg)
+assert_eq(p_ok, true, "unknown net mode: stable absence (streak 3) is offline play")
+assert_eq(p_reason, "offline_local_authority", "stable offline reason")
+
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 1,
+      no_session_streak = 3, saw_session = false }, true, policy_lan)
+assert_eq(p_ok, true, "stable absence + LAN opt-in allowed")
+assert_eq(p_reason, "lan_unverified_allowed", "stable LAN opt-in reason")
+
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 1,
+      no_session_streak = 10, saw_session = true }, true, policy_cfg)
+assert_eq(p_ok, false, "session seen earlier: later absence is NOT offline play")
+assert_eq(p_reason, "unverified_multiplayer_session", "saw_session fail-closed reason")
+
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 1,
+      no_session_streak = 3, saw_session = false }, true, policy_no_solo)
+assert_eq(p_ok, false, "stable offline blocked when allow_offline_solo=false")
+assert_eq(p_reason, "offline_solo_disallowed", "stable offline solo disallowed reason")
+
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 1, net_mode = 0 }, true, policy_no_solo)
+assert_eq(p_ok, false, "block standalone solo when allow_offline_solo=false")
+assert_eq(p_reason, "offline_solo_disallowed", "offline_solo_disallowed reason")
+
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "active", has_session = true, settings_complete = true, is_private = true,
       session_tag = "SearchTag_36", supports_mods = false }, true, policy_cfg)
 assert_eq(p_ok, false, "block supports_mods=false")
 assert_eq(p_reason, "lobby_no_mods", "supports_mods reason")
 
-local policy_lan = { enabled = true, require_private_lobby = true, respect_no_mods_tag = true,
-                     allow_offline_solo = true, allow_lan_without_session = true }
 p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 2 }, true, policy_lan)
 assert_eq(p_ok, true, "allow LAN when opted in")
 assert_eq(p_reason, "lan_unverified_allowed", "LAN allowed reason")
@@ -265,6 +309,31 @@ assert_near(ovr_cfg.size_overrides["0.5"], 0.75, 1e-6, "valid override preserved
 assert_near(ovr_cfg.size_overrides["1.5"], 2.0, 1e-6, "numeric override key normalized to string")
 assert_eq(ovr_cfg.size_overrides["bad_neg"], nil, "negative override stripped")
 assert_eq(ovr_cfg.size_overrides["bad_str"], nil, "string override stripped")
+
+-- 10. L12: numeric-looking string override keys are normalized with a warning;
+--     impossible keys (control/IPC chars) warn and are dropped.
+local canon_ovr, canon_warns = SizeMath.validate_and_normalize_config({
+    size_overrides = {
+        ["1.50"] = 2.0,
+        ["0.500"] = 0.6,
+    },
+}, SizeMath.DEFAULT_CONFIG)
+assert_near(canon_ovr.size_overrides["1.5"], 2.0, 1e-6, "numeric-looking key '1.50' normalized to '1.5'")
+assert_near(canon_ovr.size_overrides["0.5"], 0.6, 1e-6, "numeric-looking key '0.500' normalized to '0.5'")
+assert_eq(canon_ovr.size_overrides["1.50"], nil, "non-canonical numeric-looking key removed")
+assert_near(SizeMath.resolve_multiplier(1.5, canon_ovr), 2.0, 1e-6, "normalized override actually matches size 1.5")
+assert_true(#canon_warns >= 2, "numeric-looking override keys emit normalization warnings")
+
+local impossible_ovr, impossible_warns = SizeMath.validate_and_normalize_config({
+    size_overrides = {
+        ["bad\nkey"] = 1.0,
+        ["pipe|key"] = 1.0,
+        ["  "] = 1.0,
+    },
+}, SizeMath.DEFAULT_CONFIG)
+assert_eq(impossible_ovr.size_overrides["bad\nkey"], nil, "control-char override key dropped")
+assert_eq(impossible_ovr.size_overrides["pipe|key"], nil, "pipe override key dropped")
+assert_true(#impossible_warns >= 3, "keys that can never match warn once each")
 
 print(string.format("SizeMath checks=%d failures=%d", checks, failures))
 if failures > 0 then os.exit(1) end

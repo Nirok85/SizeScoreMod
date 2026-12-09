@@ -71,9 +71,32 @@ static void read_file_str(const wchar_t* path, char* buf, size_t cap) {
     fclose(f);
 }
 
+// Extracts the value of `key=` from a stats.txt snapshot into out (bounded).
+static bool stats_value(const char* stats, const char* key, char* out, size_t cap) {
+    if (!stats || !key || !out || cap == 0) return false;
+    out[0] = '\0';
+    const size_t key_len = strlen(key);
+    const char* p = stats;
+    while (p && *p) {
+        if (strncmp(p, key, key_len) == 0 && p[key_len] == '=') {
+            const char* v = p + key_len + 1;
+            size_t n = 0;
+            while (v[n] && v[n] != '\n' && v[n] != '\r' && n + 1 < cap) {
+                out[n] = v[n];
+                n++;
+            }
+            out[n] = '\0';
+            return true;
+        }
+        p = strchr(p, '\n');
+        if (p) p++;
+    }
+    return false;
+}
+
 int wmain(int argc, wchar_t** argv) {
     if (argc < 4) {
-        fprintf(stderr, "Usage: test_ue4ss_registration.exe <mode:1|2|3|4> <mock_ue4ss_dll> <mod_dir>\n");
+        fprintf(stderr, "Usage: test_ue4ss_registration.exe <mode:1|2|3|4|5> <mock_ue4ss_dll> <mod_dir>\n");
         return 2;
     }
 
@@ -97,9 +120,10 @@ int wmain(int argc, wchar_t** argv) {
     FnLuaCmd cmd_cfg = (FnLuaCmd)GetProcAddress(hHook, "CmdConfigure");
     FnLuaCmd cmd_sync = (FnLuaCmd)GetProcAddress(hHook, "CmdSyncMultipliers");
     FnLuaCmd cmd_stats = (FnLuaCmd)GetProcAddress(hHook, "CmdWriteStats");
-    assert(cmd_ensure && cmd_cfg && cmd_sync && cmd_stats);
+    FnLuaCmd cmd_reenable = (FnLuaCmd)GetProcAddress(hHook, "CmdReenable");
+    assert(cmd_ensure && cmd_cfg && cmd_sync && cmd_stats && cmd_reenable);
 
-    char stats_buf[8192];
+    char stats_buf[16384];
 
     if (mode == 1) {
         FnSetPtr set_fn = (FnSetPtr)GetProcAddress(hUe4ss, "MockSetExpectedFunction");
@@ -122,6 +146,13 @@ int wmain(int argc, wchar_t** argv) {
         assert(strstr(stats_buf, "abi_ok=1") != nullptr);
         assert(strstr(stats_buf, "ue4ss_version=4.0.0.0") != nullptr);
         assert(strstr(stats_buf, "game_thread_guard=1") != nullptr);
+        assert(strstr(stats_buf, "restart_kind=none") != nullptr);
+        assert(strstr(stats_buf, "restart_required=0") != nullptr);
+        // L1: toolset/CRT identity is reported.
+        assert(strstr(stats_buf, "toolset=msvc") != nullptr);
+        // M8/L4: build-script hash and unknown param sizes before any configure.
+        assert(strstr(stats_buf, "build_script_sha256=") != nullptr);
+        assert(strstr(stats_buf, "param_sizes=-1,-1") != nullptr);
 
         // Configure with ps_prop=0, pts_prop=0: C++ must resolve them via UE4SS.dll FindProperty!
         alignas(16) uint8_t fake_fn[0x100] = {1};
@@ -130,17 +161,53 @@ int wmain(int argc, wchar_t** argv) {
         alignas(16) uint8_t fake_code[16] = {4};
         set_fn(fake_fn);
 
-        char cfg_buf[512];
+        char cfg_buf[1024];
         sprintf_s(cfg_buf,
             "config_gen=1\nhu_fn=%llX\nps_prop=0\npts_prop=0\nenabled=1\nrounding=carry\nmin_points=0\n",
             (unsigned long long)(uintptr_t)fake_fn);
         write_checked_ipc(cfg_path, cfg_buf);
         assert(cmd_cfg(nullptr) == 0);
 
-        char mult_buf[512];
+        char mult_buf[1024];
         sprintf_s(mult_buf,
             "mult_gen=1\nenabled=1\nround_token=1\nps=%llX|0.5000|0.5000|Hider05\n",
             (unsigned long long)(uintptr_t)fake_ps05);
+        write_checked_ipc(mult_path, mult_buf);
+        assert(cmd_sync(nullptr) == 0);
+
+        // M8: the resolved FArrayProperty inner element widths (8 / 4) must be
+        // verified and reported; abi_ok stays 1.
+        assert(cmd_stats(nullptr) == 0);
+        read_file_str(stats_path, stats_buf, sizeof(stats_buf));
+        assert(strstr(stats_buf, "param_types_ok=1") != nullptr);
+        assert(strstr(stats_buf, "param_sizes=8,4") != nullptr);
+        assert(strstr(stats_buf, "abi_ok=1") != nullptr);
+
+        // M9b: a config carrying this process's instance id is accepted ...
+        char instance_id[64];
+        assert(stats_value(stats_buf, "instance_id", instance_id, sizeof(instance_id)));
+        char cfg_with_instance[1200];
+        sprintf_s(cfg_with_instance,
+            "config_gen=2\nhu_fn=%llX\nps_prop=0\npts_prop=0\nenabled=1\nrounding=carry\nmin_points=0\ninstance_id=%s\n",
+            (unsigned long long)(uintptr_t)fake_fn,
+            instance_id);
+        write_checked_ipc(cfg_path, cfg_with_instance);
+        assert(cmd_cfg(nullptr) == 0);
+        // ... and a config owned by another instance is rejected WITHOUT latching.
+        sprintf_s(cfg_with_instance,
+            "config_gen=3\nhu_fn=%llX\nps_prop=0\npts_prop=0\nenabled=1\nrounding=carry\nmin_points=0\ninstance_id=DEADBEEF\n",
+            (unsigned long long)(uintptr_t)fake_fn);
+        write_checked_ipc(cfg_path, cfg_with_instance);
+        assert(cmd_cfg(nullptr) == -1);
+        assert(cmd_stats(nullptr) == 0);
+        read_file_str(stats_path, stats_buf, sizeof(stats_buf));
+        assert(strstr(stats_buf, "last_cmd_status=foreign_config_instance") != nullptr);
+        assert(strstr(stats_buf, "restart_required=0") != nullptr);
+        assert(strstr(stats_buf, "abi_ok=1") != nullptr);
+
+        // Restore the accepted config for the callback scenarios.
+        write_checked_ipc(cfg_path, cfg_buf);
+        assert(cmd_cfg(nullptr) == 0);
         write_checked_ipc(mult_path, mult_buf);
         assert(cmd_sync(nullptr) == 0);
 
@@ -162,7 +229,14 @@ int wmain(int argc, wchar_t** argv) {
         assert(invoke_cb(fake_hunter, &frame, nullptr) == 0);
         assert(pts_items[0] == 22);
 
-        // Unrelated worker-thread UFunction callbacks must be skipped without tripping ABI error
+        // M10: a matching target call increments target_matches.
+        assert(cmd_stats(nullptr) == 0);
+        read_file_str(stats_path, stats_buf, sizeof(stats_buf));
+        assert(strstr(stats_buf, "target_matches=1") != nullptr);
+        assert(strstr(stats_buf, "total_events=1") != nullptr);
+
+        // Unrelated worker-thread UFunction callbacks must be skipped without
+        // tripping an ABI error, but must be counted as target skips (M10).
         MockFFrame other_frame;
         memset(&other_frame, 0, sizeof(other_frame));
         other_frame.slots[2] = (uint64_t)(uintptr_t)fake_code;
@@ -174,8 +248,32 @@ int wmain(int argc, wchar_t** argv) {
         assert(strstr(stats_buf, "abi_ok=1") != nullptr);
         assert(strstr(stats_buf, "abi_errors=0") != nullptr);
         assert(strstr(stats_buf, "restart_required=0") != nullptr);
+        assert(strstr(stats_buf, "last_skip_status=not_target_node") != nullptr);
+        assert(strstr(stats_buf, "target_skips=1") != nullptr);
 
-        // Non-GameThread callback for target Hunter function must fail closed without mutating points
+        // M6: a per-call data anomaly (out-of-range points) is skipped WITHOUT
+        // latching restart_required and is reported through warn counters.
+        set_gt(1);
+        pts_items[0] = INT32_MAX;
+        assert(invoke_cb(fake_hunter, &frame, nullptr) == 0);
+        assert(pts_items[0] == INT32_MAX);
+        assert(cmd_stats(nullptr) == 0);
+        read_file_str(stats_path, stats_buf, sizeof(stats_buf));
+        assert(strstr(stats_buf, "restart_required=0") != nullptr);
+        assert(strstr(stats_buf, "restart_kind=none") != nullptr);
+        assert(strstr(stats_buf, "warn_count=1") != nullptr);
+        assert(strstr(stats_buf, "last_warn_status=points_out_of_range") != nullptr);
+        assert(strstr(stats_buf, "abi_ok=1") != nullptr);
+        // CmdReenable clears the data-class warning state (not an ABI latch).
+        assert(cmd_reenable(nullptr) == 0);
+        assert(cmd_stats(nullptr) == 0);
+        read_file_str(stats_path, stats_buf, sizeof(stats_buf));
+        assert(strstr(stats_buf, "warn_count=0") != nullptr);
+        assert(strstr(stats_buf, "last_warn_status=none") != nullptr);
+        assert(strstr(stats_buf, "last_cmd_status=reenabled") != nullptr);
+
+        // Non-GameThread callback for target Hunter function must fail closed
+        // without mutating points and must latch restart_required.
         set_gt(0);
         pts_items[0] = 45;
         assert(invoke_cb(fake_hunter, &frame, nullptr) == 0);
@@ -184,6 +282,14 @@ int wmain(int argc, wchar_t** argv) {
         read_file_str(stats_path, stats_buf, sizeof(stats_buf));
         assert(strstr(stats_buf, "abi_ok=0") != nullptr);
         assert(strstr(stats_buf, "abi_status=non_game_thread_callback") != nullptr);
+        assert(strstr(stats_buf, "restart_required=1") != nullptr);
+        assert(strstr(stats_buf, "restart_kind=abi") != nullptr);
+
+        // CmdReenable must NEVER clear an ABI-class latch.
+        assert(cmd_reenable(nullptr) == -1);
+        assert(cmd_stats(nullptr) == 0);
+        read_file_str(stats_path, stats_buf, sizeof(stats_buf));
+        assert(strstr(stats_buf, "last_cmd_status=abi_latched") != nullptr);
         assert(strstr(stats_buf, "restart_required=1") != nullptr);
     } else if (mode == 2) {
         FnGetInt get_calls = (FnGetInt)GetProcAddress(hUe4ss, "MockGetRegisterCalls");
@@ -206,12 +312,35 @@ int wmain(int argc, wchar_t** argv) {
         assert(strstr(stats_buf, "abi_ok=0") != nullptr);
         assert(strstr(stats_buf, "abi_status=incompatible_pre_pls_export") != nullptr);
     } else if (mode == 4) {
+        FnGetInt get_calls = (FnGetInt)GetProcAddress(hUe4ss, "MockGetRegisterCalls");
+        assert(get_calls != nullptr);
         assert(cmd_ensure(nullptr) == -1);
+        // The mock counts the entry into the registration export before it
+        // faults; the point is that the hook reports the SEH fault instead of
+        // crashing and never arms itself.
+        assert(get_calls() == 1);
         assert(cmd_stats(nullptr) == 0);
         read_file_str(stats_path, stats_buf, sizeof(stats_buf));
         assert(strstr(stats_buf, "hook_registered=0") != nullptr);
         assert(strstr(stats_buf, "abi_ok=0") != nullptr);
         assert(strstr(stats_buf, "abi_status=register_seh_fault") != nullptr);
+        // The registration failure is not latched: CmdEnsureHook may be retried.
+        assert(strstr(stats_buf, "restart_required=0") != nullptr);
+        assert(cmd_ensure(nullptr) == -1);
+        assert(get_calls() == 2);
+    } else if (mode == 5) {
+        // M7: missing IsInGameThread export must fail registration closed.
+        FnGetInt get_calls = (FnGetInt)GetProcAddress(hUe4ss, "MockGetRegisterCalls");
+        assert(get_calls != nullptr);
+        assert(cmd_ensure(nullptr) == -1);
+        assert(get_calls() == 0);
+        assert(cmd_stats(nullptr) == 0);
+        read_file_str(stats_path, stats_buf, sizeof(stats_buf));
+        assert(strstr(stats_buf, "hook_registered=0") != nullptr);
+        assert(strstr(stats_buf, "abi_ok=0") != nullptr);
+        assert(strstr(stats_buf, "game_thread_guard=0") != nullptr);
+        assert(strstr(stats_buf, "abi_status=missing_is_in_game_thread_export") != nullptr);
+        assert(strstr(stats_buf, "restart_required=0") != nullptr);
     } else {
         return 3;
     }
