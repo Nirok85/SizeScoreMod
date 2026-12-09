@@ -2,15 +2,15 @@
 
 > God node · 9 connections · `native/SizeScoreHook.cpp`
 
-**Community:** [Native Hook Core and Frame Parser](Native_Hook_Core_and_Frame_Parser.md)
+**Community:** [Native Hook Core and Docs](Native_Hook_Core_and_Docs.md)
 
 ## Connections by Relation
 
 ### calls
-- extract_and_validate_frame_seh() `EXTRACTED`
 - OnPreProcessLocalScript() `EXTRACTED`
-- find_entry() `EXTRACTED`
+- extract_and_validate_frame_seh() `EXTRACTED`
 - set_abi_status() `EXTRACTED`
+- find_entry() `EXTRACTED`
 - clamp_mult() `EXTRACTED`
 - apply_scale() `EXTRACTED`
 - record_recent() `EXTRACTED`

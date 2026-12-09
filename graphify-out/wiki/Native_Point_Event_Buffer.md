@@ -13,7 +13,7 @@
 
 ## Relationships
 
-- [Native Hook Core and Frame Parser](Native_Hook_Core_and_Frame_Parser.md) (1 shared connections)
+- [Native Hook Core and Docs](Native_Hook_Core_and_Docs.md) (1 shared connections)
 
 ## Source Files
 

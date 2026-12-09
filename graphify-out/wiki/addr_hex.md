@@ -1,19 +1,20 @@
 # addr_hex()
 
-> God node · 8 connections · `Mod/SizeScoreMod/Scripts/main.lua`
+> God node · 9 connections · `Mod/SizeScoreMod/Scripts/main.lua`
 
-**Community:** [UE4SS Lua Runtime and HUD](UE4SS_Lua_Runtime_and_HUD.md)
+**Community:** [Lua Runtime Main Loop](Lua_Runtime_Main_Loop.md)
 
 ## Connections by Relation
 
 ### calls
-- [sync_state()](sync_state.md) `EXTRACTED`
 - [is_valid()](is_valid.md) `EXTRACTED`
-- [register_degraded_post_hook()](register_degraded_post_hook.md) `EXTRACTED`
-- [update_hud()](update_hud.md) `EXTRACTED`
+- [sync_state()](sync_state.md) `EXTRACTED`
 - refresh_survivors() `EXTRACTED`
+- register_degraded_post_hook() `EXTRACTED`
+- update_hud() `EXTRACTED`
 - ensure_hud() `EXTRACTED`
 - push_native_config() `EXTRACTED`
+- read_session_info_cached() `EXTRACTED`
 
 ### contains
 - main.lua `EXTRACTED`
