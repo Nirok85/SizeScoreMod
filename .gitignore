@@ -37,3 +37,6 @@ __pycache__/
 Thumbs.db
 .vs/
 *.user
+
+# local audit evidence (screenshots, live logs, probes)
+.audit/

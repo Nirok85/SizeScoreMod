@@ -1,3 +1,11 @@
+[HISTORICAL SNAPSHOT — SUPERSEDED BY AUDIT_v2.txt AND MODLOG.md]
+Note: This file preserves the 2026-12-09 pre-remediation audit report for history.
+Claims below (e.g. "SizeMath checks=78", "8 native scenarios", "the installer
+can deploy a stale DLL", "warning-only stale-DLL gate", and "no live game test
+was performed") reflect that earlier snapshot and are superseded by AUDIT_v2.txt
+(static review + live in-game verification) and the remediation logged in
+MODLOG.md. Keep this file unchanged apart from this header.
+
 ================================================================================
 SizeScoreMod — FULL PROJECT AUDIT
 ================================================================================

@@ -1,1 +1,20 @@
+# Repository-wide text policy: normalise text files to LF (both in the index and
+# in the working tree), which keeps the mixed LF/CRLF tree consistent.
+* text=auto eol=lf
+
+# Binary artifacts must never be treated as text (no EOL conversion, no diffs).
+*.dll binary
+*.lib binary
+*.obj binary
+*.res binary
+*.exp binary
+*.png binary
+
+# graphify knowledge-graph JSON is merged with the "graphify" merge driver.
+# The driver is NOT committed here - it is configured locally only:
+#   git config merge.graphify.name "graphify JSON merge"
+#   git config merge.graphify.driver "graphify merge-driver %O %A %B"
+# If the driver is missing, git falls back to a normal text merge and leaves
+# conflict markers on a conflict (fail-safe: the JSON is never silently
+# corrupted, but it must be merged by hand). See the README repository-structure note.
 graphify-out/graph.json merge=graphify

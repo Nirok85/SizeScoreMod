@@ -51,7 +51,7 @@
    .\Install-SizeScoreMod.ps1 -GameDir "C:\Program Files (x86)\Steam\steamapps\common\MECCHA CHAMELEON"
    ```
 
-3. Запустите игру, создайте **приватное лобби** и начните раунд. В левом верхнем углу должна появиться плашка `SizeScore: ACTIVE` (или `Size x1.5 | Score x1.5`, если вы сами прячетесь). Клавиша **F7** включает и выключает мод на лету.
+3. Запустите игру **через Steam** (прямой запуск `PenguinHotel-Win64-Shipping.exe` не проходит EOS-авторизацию — см. [Ограничения и совместимость](#ограничения-и-совместимость)), создайте **приватное лобби**. Плашка статуса в левом верхнем углу появляется уже **в лобби, до старта раунда** — `SizeScore: READY (lobby)`; в фазе подготовки — `SizeScore: READY (N hiders)` или `Size x1.4  |  Ready (x1.4)` для прячущегося; если политика запрещает масштабирование — `SizeScore: OFF (<причина>)`. В активном раунде плашка сменяется на `SizeScore: ACTIVE (N hiders)` / `Size x1.5  |  Score x1.5`. Клавиша **F7** включает и выключает мод на лету.
 
 Если плашки нет — смотрите [Если что-то не работает](#если-что-то-не-работает).
 
@@ -61,7 +61,7 @@
 
 ### Множитель = размер тела
 
-Базовое правило (`multiplier_mode = "linear"`): `множитель = размер тела`. Работает для любого размера — стандартного (`0.5`, `1.0`, `1.4`, `1.5`, `1.7`) и кастомного/динамического, который игра иногда выдаёт в режимах с изменением размера. Ограничивается «предохранителем» `0.1 … 10.0`, чтобы кривой скейл не выдал `x1000` очков.
+Базовое правило (по умолчанию `multiplier_mode = "linear_with_overrides"`): `множитель = размер тела` (после проверки `size_overrides`; режим `"linear"` — тот же множитель, но без переопределений). Работает для любого размера — стандартного (`0.5`, `1.0`, `1.4`, `1.5`, `1.7`) и кастомного/динамического, который игра иногда выдаёт в режимах с изменением размера. Ограничивается «предохранителем» `0.1 … 10.0`, чтобы кривой скейл не выдал `x1000` очков.
 
 Размер берётся из нескольких источников и проверяется по очереди — так мод устойчив к тому, что игра называет ассеты по-разному:
 
@@ -104,12 +104,12 @@
 |---|---|
 | Игра | **MECCHA CHAMELEON** (Steam AppID `4704690`, `PenguinHotel-Win64-Shipping.exe`) |
 | Движок | Unreal Engine **5.6** |
-| Загрузчик модов | **UE4SS v4.0.0** (`30afe5ff`, ставится как `dwmapi.dll`) |
+| Загрузчик модов | **UE4SS v4.0.0** (`30afe5ff`), `FileVersion` строго `4.0.0.0` (жёсткий белый список, как в нативной DLL), ставится как прокси-загрузчик (`dwmapi.dll` / `winmm.dll` / `xinput1_3.dll`) |
 | ОС | Windows 10/11 x64 |
 | Установка | **только на хост** (у клиентов мод не нужен) |
 | Для сборки DLL | Visual Studio 2019/2022/2026 с «Desktop development with C++» |
 
-> **Версия UE4SS важна.** Нативный пре-хук проверяет ABI и при несовпадении версии/структур **сам отключает масштабирование**, вместо того чтобы портить очки. То есть на неподдерживаемой версии мод не сломает игру — он просто не будет работать.
+> **Версия UE4SS важна.** Нативный пре-хук проверяет ABI и при несовпадении версии/структур **сам отключает масштабирование**, вместо того чтобы портить очки. То есть на неподдерживаемой версии мод не сломает игру — он просто не будет работать. Установщик проверяет это заранее: `ue4ss\UE4SS.dll` должен существовать, его `FileVersion` обязан быть `4.0.0.0`, а рядом с игрой — лежать прокси-загрузчик; иначе установка прерывается до любых изменений в папке игры.
 
 ---
 
@@ -134,7 +134,9 @@
 .\Install-SizeScoreMod.ps1 -Uninstall
 ```
 
-Установщик проверяет свежесть и манифест `SizeScoreHook.dll` (при наличии исходников автоматически пересобирает устаревшую DLL или завершается ошибкой под `-NoBuild`), собирает обновление во временную папку-соседа, валидирует дерево, сохраняет ваш `config.lua` и делает транзакционную замену с откатом всей предыдущей установки при любом сбое.
+Установщик сначала проверяет, что UE4SS v4 действительно установлен: `ue4ss\UE4SS.dll` существует, его `FileVersion` входит в белый список `4.0.0.0` (тот же, что в `native\SizeScoreHook.cpp`), и рядом лежит прокси-загрузчик (`dwmapi.dll`, `winmm.dll` или `xinput1_3.dll`). Если игра запущена, установка и удаление прерываются с сообщением — загруженную DLL нельзя заменить. Затем установщик проверяет свежесть и манифест `SizeScoreHook.dll` (при наличии исходников автоматически пересобирает устаревшую DLL или завершается ошибкой под `-NoBuild`), собирает обновление во временную папку-соседа, валидирует дерево, сохраняет ваш `config.lua` и делает транзакционную замену с откатом всей предыдущей установки при любом сбое. Откат строгий: если восстановить дерево автоматически не удалось, установщик печатает пути оставшихся backup/staging-каталогов для ручной уборки (а не глотает ошибку).
+
+> **Права на запись.** Steam-библиотека часто лежит в `C:\Program Files (x86)`, куда обычному пользователю писать нельзя. Если PowerShell не может создать файл в `...\Chameleon\Binaries\Win64\ue4ss\Mods`, установщик останавливается с подсказкой: запустите PowerShell **от администратора** или выберите Steam-библиотеку, доступную для записи (перенос игры в другую библиотеку).
 
 > Если PowerShell блокирует запуск скрипта: `powershell -ExecutionPolicy Bypass -File .\Install-SizeScoreMod.ps1`
 
@@ -167,11 +169,13 @@ ue4ss\Mods\SizeScoreMod\
 
 ```
 [SizeScoreMod] SizeScoreMod initialized (root=...).
-[SizeScoreMod] Native pre-hook ready (abi_ok=1) ...
+[SizeScoreMod] Native ProcessLocalScriptFunction pre-hook armed (ue4ss=4.0.0.0, abi=ok, instance=...).
 [SizeScoreMod] Policy state: allowed=true reason=private_lobby_allowed
 ```
 
-В самой игре: приватное лобби → раунд → плашка `SizeScore: ...` в левом верхнем углу. Наличие/отсутствие масштабирования видно по попапам `+N`.
+`Policy state` печатается **только при смене** состояния (а не каждые 250 мс), поэтому в логе за сессию обычно несколько таких строк. Точное имя `ue4ss=4.0.0.0` в строке взведения хука — полезный признак: если там другая версия, нативный хук не взведётся (поле `instance=...` появилось вместе с защитой от двух экземпляров игры; в старых сборках его нет).
+
+В самой игре плашка `SizeScore: ...` видна уже **в лобби** (фаза 0) — это индикатор того, что мод загружен, какая политика активна и каков множитель. Если консоль UE4SS не включена (по умолчанию она выключена, см. [HUD-индикатор, горячая клавиша и консоль](#hud-индикатор-горячая-клавиша-и-консоль)), те же данные без чтения лога лежат в файле `<Mods>\SizeScoreMod\runtime\status.txt`, который мод обновляет каждые ~2 секунды. Наличие/отсутствие масштабирования в раунде видно по попапам `+N`.
 
 ---
 
@@ -229,19 +233,31 @@ BP_FirstPersonCharacter_cLeon_Character_Hunter_C:AddtoViewDatas(Server)
 
 Мод намеренно **отказывается работать там, где не может проверить правила лобби**, вместо того чтобы тихо менять баланс чужим игрокам. Масштабирование отключается, если:
 
-| Причина (`sizescore status`) | Когда возникает |
+| Причина (`sizescore status` / HUD / `runtime\status.txt`) | Когда возникает |
 |---|---|
 | `not_authority` | вы не хост — считает сервер, у клиента мод не нужен |
 | `disabled_by_config` | `enabled = false` в конфиге |
-| `session_inspect_failed` | не удалось прочитать `OnlineSessionSubsystem` |
+| `session_inspect_failed` | устаревшая общая причина «не удалось прочитать `OnlineSessionSubsystem`»; современные сборки печатают конкретную причину из списка ниже |
+| `no_subsystem` | подсистема онлайн-сессии не найдена (ещё не создана / не тот контекст) |
+| `read_error` | исключение/сбой при чтении настроек сессии |
+| `settings_missing` | `GetSessionSettings()` вернул объект без `Settings` |
+| `settings_iter_failed` | настройки не удалось перебрать (исключение при чтении) |
+| `settings_empty` | в настройках сессии ноль записей — доверять нельзя |
+| `get_value_failed` | `GetSessionSettings():GetValue()` вернул `nil` или выбросил исключение |
+| `session_unverified_offline` | сессия отсутствует меньше ~3 обновлений подряд, а тип сети не exposed в Lua — «офлайн» ещё не подтверждён |
 | `public_lobby_blocked` | лобби публичное (`IsPrivate ~= true`) |
 | `privacy_unknown_blocked` | приватность лобби не определена |
 | `lobby_no_mods` | в настройках лобби запрещены моды |
 | `search_tag_37_no_mods` | в теге сессии есть `SearchTag_37` («no mods») |
-| `session_tag_unknown_blocked` | тег сессии прочитать не удалось |
+| `session_tag_unknown_blocked` | тег сессии прочитать не удалось (в т.ч. пустая строка) |
 | `unverified_multiplayer_session` | LAN/listen-сессия без онлайн-сессии: приватность и тег непроверяемы |
 | `player_count_unknown` | неизвестно число игроков |
 | `offline_solo_disallowed` | одиночная игра запрещена конфигом |
+| `foreign_instance_config` | `runtime\`-файлы принадлежат другому запущенному экземпляру игры (две копии игры на одной машине) |
+| `native_config_write_failed` | Lua не смог записать `runtime\config.cfg`/`multipliers.cfg` для нативной DLL (права/антивирус/лок) |
+| `native_data_latch` | нативная DLL зафиксировала серию аномалий данных (не ABI) и временно остановила масштабирование; лечится `CmdReenable`/перезапуском раунда |
+| `internal_error` | ошибка внутри Lua-цикла обновления (мод безопасно выключается); подробности — в `UE4SS.log` |
+| `hook_never_matched` | хук зарегистрирован, но ни разу не совпал с целевой функцией `AddtoViewDatas(Server)` (обычно после обновления игры — мод безопасно не масштабирует); пишется в лог и `status.txt` |
 
 Играть можно в одиночке (`offline_local_authority`) и в приватном лобби (`private_lobby_allowed`). Для доверенного LAN есть осознанный опт-ин `allow_lan_without_session = true`. Проверка настроек сессии кэшируется для производительности и принудительно сбрасывается при смене `GameState`, числа игроков, фазы/режима игры; в лобби и при запрете кэш обновляется каждые ~0.5 с (в активном раунде — каждые ~2.0 с).
 
@@ -258,7 +274,7 @@ BP_FirstPersonCharacter_cLeon_Character_Hunter_C:AddtoViewDatas(Server)
 - Экспорт `RegisterProcessLocalScriptFunctionPreCallback` проверяется только по **точному mangled-имени** сигнатуры `void(UObject*, FFrame&, void*)` после проверки версии `UE4SS.dll` по белому списку (`4.0.0.0`); префиксное сканирование используется только для диагностики (`incompatible_pre_pls_export`) и никогда не вызывает недоказанный экспорт. Сама регистрация защищена границей SEH.
 - Параметры `PlayerStates` и `Points` связываются строго по `FProperty*` (`outparam_mode=1`), с разрешением через Lua `ForEachProperty` или C++ `UStruct::FindProperty`.
 - Конфигурация `RuntimeConfig` считывается под `SRWLOCK`, а IPC-файлы (`runtime\config.cfg`, `runtime\multipliers.cfg`, `runtime\stats.txt`) пишутся атомарно через временный файл, содержат монотонные счётчики поколений (`config_gen`, `mult_gen`, `stats_seq`) и контрольную сумму FNV-1a (`checksum`).
-- В DLL вшивается `build_stamp` (`__TIMESTAMP__` — время последнего изменения исходника на момент сборки, **source-mtime-at-build**, может меняться после `git clone`) и `SIZESCORE_SOURCE_SHA256` (авторитетный SHA-256 содержимого исходника, сверяемый установщиком, манифестом `SizeScoreHook.sha256` и тестами).
+- В DLL вшивается `build_stamp=hash-based` (детерминированная метка вместо `__TIMESTAMP__`), `SIZESCORE_SOURCE_SHA256` (авторитетный SHA-256 содержимого исходника) и `SIZESCORE_BUILD_SCRIPT_SHA256` (SHA-256 `native/build.bat`); установщик и тесты сверяют их с манифестом `SizeScoreHook.sha256` (`dll_sha256`, `source_sha256`, `build_script_sha256`).
 - Все поля `config.lua` валидируются после слияния с `config_defaults.lua`; неверные типы, неизвестные ключи или `min_multiplier > max_multiplier` безопасно сбрасываются к значениям по умолчанию с записью предупреждения в `UE4SS.log`.
 
 </details>
@@ -313,20 +329,40 @@ return {
 
 ## HUD-индикатор, горячая клавиша и консоль
 
-Плашка видна только хосту и только в матче. Цвет и текст подсказывают состояние:
+Плашка видна только хосту, но теперь показывается **и в лобби (фаза 0)**, и в матче. Точные тексты:
 
 | Плашка | Значение |
 |---|---|
-| `SizeScore: ACTIVE (N hiders)` / `Size x1.5 \| Score x1.5` | всё работает; для прячущегося показывается его размер и множитель (зелёный — множитель < 1, оранжевый — > 1) |
-| `SizeScore: READY (N hiders)` | лобби/фаза подготовки, мод готов |
-| `SizeScore: IDLE (...)` | вне активной фазы; в скобках — причина из таблицы политики |
-| `SizeScore: OFF (<причина>)` | масштабирование запрещено политикой |
+| `SizeScore: READY (lobby)` | лобби (фаза 0) — мод загружен и ждёт старта; теперь плашка видна и здесь |
+| `SizeScore: READY (N hiders)` | фаза подготовки (1), мод готов; `N` — число прячущихся |
+| `Size x1.4  |  Ready (x1.4)` | фаза подготовки (1), вы сами прячетесь: ваш размер и множитель (в формате `Size x%.2g  \|  Ready (x%.2g)`, **два пробела** вокруг `\|`) |
+| `SizeScore: ACTIVE (N hiders)` | активный раунд (фаза 2), всё работает |
+| `Size x1.5  |  Score x1.5` | активный раунд, вы сами прячетесь (точный формат `Size x%.2g  \|  Score x%.2g`, **два пробела** вокруг `\|`; `%.2g` = две значащие цифры, поэтому `Size x1.5`, `Size x0.5`, `Size x1.7`) |
+| `SizeScore: IDLE (<причина>)` | вне активной фазы/неизвестный режим; в скобках — причина из таблицы политики |
+| `SizeScore: OFF (<причина>)` | масштабирование запрещено политикой (причина из таблицы выше) |
+| `SizeScore: OFF (native_disarmed)` | нативная DLL зарегистрирована, но непригодна (например, после сбоя ABI/CmdDisable) — нужен перезапуск игры |
 | `SizeScore: DEGRADED (LookState only)` | DLL недоступна, работает ограниченный режим |
 | `SizeScore: ROUND END` | конец раунда |
 
+Цвет для строк с размером: **зелёный** при множителе `< 0.99` (маленький — очков меньше), **оранжевый** при `> 1.01` (большой — очков больше), нейтральный в диапазоне `0.99…1.01`. Сам значок у хоста, который не прячется, — голубой/серый по состоянию.
+
 **Горячая клавиша:** `F7` — включить/выключить на лету (в логе: `Runtime scaling toggled`). Меняется через `hotkey_toggle` (для отключения используйте `false`, а не `nil`). При `sizescore reload` старый колбэк сразу перестаёт срабатывать, а новая клавиша привязывается, если свободна (полное снятие регистрации клавиши в UE4SS v4 происходит при перезапуске игры).
 
-**Консоль UE4SS** (клавиша открытия зависит от настроек UE4SS; команды выполняются на хосте):
+### `runtime\status.txt` — диагностика без консоли
+
+Мод раз в ~2 секунды (и при принудительной синхронизации) атомарно перезаписывает `<Mods>\SizeScoreMod\runtime\status.txt` (`tmp`+rename, с `.bak`-fallback). Формат — строки `key=value` с ASCII-ключами и очищенными значениями. Текущий набор ключей: `seq`, `mode`, `allowed`, `reason`, `phase`, `game_mode`, `players`, `active`, `native_hook`, `abi_ok`, `restart_kind`, `target_matches`, `sync_fail_count`, `hiders`, `last_sync_status`, `hook_never_matched`, а также строки `hider=<PlayerState>|size=<число>|mult=<число>` (по одной на каждого прячущегося). Файл можно открыть Блокнотом, пока игра запущена; это полноценная замена `sizescore status`, когда консоль UE4SS выключена. Если файл не появился — мод не загрузился или не дошёл до `sync_state` (смотрите `UE4SS.log`).
+
+### Консоль UE4SS: по умолчанию она выключена
+
+В штатной установке UE4SS консоль **выключена**: в `...\Win64\ue4ss\UE4SS-settings.ini` по умолчанию стоят `ConsoleEnabled = 0` и `GuiConsoleEnabled = 0`, а в `...\Win64\ue4ss\Mods\mods.txt` — `ConsoleEnablerMod : 0`. Пока консоль выключена, команды `sizescore ...` недоступны (в `UE4SS.log` при этом нет ошибок — это ожидаемо). Включить можно одним из способов:
+
+1. **GUI-консоль (рекомендуется):** в `UE4SS-settings.ini` (ключи лежат в секции `[General]`; если раскладка другая — найдите их по имени) установите `GuiConsoleEnabled = 1` и `GuiConsoleVisible = 1`; при необходимости также `ConsoleEnabled = 1`.
+2. **ConsoleEnablerMod:** в `ue4ss\Mods\mods.txt` замените `ConsoleEnablerMod : 0` на `ConsoleEnablerMod : 1`.
+3. Перезапустите игру; клавиша открытия консоли задаётся в `UE4SS-settings.ini` (`ConsoleKey`, по умолчанию `` ` ``/`~` — зависит от версии и раскладки).
+
+Без консоли используйте `runtime\status.txt` (выше) и HUD — для штатной диагностики этого достаточно.
+
+Команды (выполняются на хосте, если консоль включена):
 
 ```
 sizescore status    # режим, политика, размеры и множители всех прячущихся, статистика нативного хука
@@ -339,25 +375,33 @@ sizescore reset     # сбросить счётчики и накопленны�
 
 ## Если что-то не работает
 
-Сначала посмотрите `sizescore status` — он сразу показывает режим и причину.
+Сначала посмотрите `runtime\status.txt` (или `sizescore status`, если консоль включена) — там сразу видно режим и причину. HUD в лобби тоже показывает состояние.
 
 | Симптом | Причина | Что делать |
 |---|---|---|
-| Плашки нет, очки ванильные | мод не загрузился | проверить `enabled.txt` рядом со `Scripts\`, искать `SizeScoreMod initialized` в `UE4SS.log` |
+| Плашки нет, очки ванильные | мод не загрузился | проверить `enabled.txt` рядом со `Scripts\`, искать `SizeScoreMod initialized` в `UE4SS.log`; убедиться, что установщик подтвердил `UE4SS verified` |
 | `SizeScore: OFF (public_lobby_blocked)` | лобби публичное | создать **приватное** лобби |
 | `SizeScore: OFF (search_tag_37_no_mods)` / `lobby_no_mods` | в лобби запрещены моды | включить моды в настройках лобби |
 | `SizeScore: OFF (not_authority)` | вы не хост | мод нужен только хосту; на клиенте он не требуется |
 | `SizeScore: OFF (unverified_multiplayer_session)` | LAN-сессия без онлайн-сессии | для доверенного LAN: `allow_lan_without_session = true`, либо играть через онлайн-сессию |
-| `SizeScore: OFF (session_inspect_failed)` | не читаются настройки сессии (в т.ч. после обновления игры) | проверить версию игры/UE4SS, при необходимости обновить мод |
+| `SizeScore: OFF (no_subsystem)` / `settings_missing` / `settings_iter_failed` / `settings_empty` / `get_value_failed` / `read_error` | настройки сессии не читаются (в т.ч. после обновления игры) | проверить версию игры/UE4SS, при необходимости обновить мод; подробности — в `UE4SS.log` |
+| `SizeScore: OFF (session_unverified_offline)` | сессия отсутствует, но «офлайн» ещё не подтверждён (меньше ~3 обновлений подряд) | подождать пару секунд; если не проходит — смотреть `UE4SS.log` (сессия может создаваться/пересоздаваться) |
+| `SizeScore: OFF (session_inspect_failed)` | устаревшая общая причина чтения сессии | то же; в новых сборках печатается конкретная причина (см. строку выше) |
+| `SizeScore: OFF (foreign_instance_config)` | два запущенных экземпляра игры используют один `runtime\` | закрыть лишнюю копию игры; если это не так — удалить `runtime\config.cfg`/`multipliers.cfg`/`stats.txt` и перезапустить игру |
+| `SizeScore: OFF (native_config_write_failed)` | Lua не может записать `runtime\`-файлы | закрыть игру, проверить права на папку мода и антивирус; запустить PowerShell от администратора и переустановить мод |
+| `hook_never_matched` в `status.txt` / `UE4SS.log` | хук взведён, но цель `AddtoViewDatas(Server)` не совпала (обычно после обновления игры) | безопасное поведение fail-closed; HUD при этом продолжает показывать штатное состояние; проверить версию игры, дождаться обновления мода |
 | `SizeScore: DEGRADED (LookState only)` | не загрузилась `SizeScoreHook.dll` | проверить, что `bin\SizeScoreHook.dll` на месте и не заблокирован антивирусом; смотреть `UE4SS.log` на `abi_ok=0` |
 | Мод работал, потом перестал | игра обновилась и поменялся ABI | это ожидаемое безопасное поведение (fail-safe); ждите обновление мода |
 | Попапы `+N` не совпадают с таблицей очков | включён `DEGRADED` или ваш конфиг меняет очки постфактум | выключить `allow_degraded_fallback`, убрать сторонние моды на очки |
-| Очки «не те» | множитель считается от размера | смотреть `sizescore status` (там `size` и `mult` по каждому игроку) или `runtime\stats.txt` |
+| Очки «не те» | множитель считается от размера | смотреть `sizescore status` / `runtime\status.txt` (там `size` и `mult` по каждому игроку) или `runtime\stats.txt` |
+| Игра не стартует, окно `Failed due to invalid or missing authentication token` | `PenguinHotel-Win64-Shipping.exe` запущен напрямую, минуя Steam | **запускайте игру только через Steam** (или `steam.exe -applaunch 4704690`); прямой запуск ломает EOS-авторизацию |
+| `sizescore ...` не работает, консоль не открывается | в UE4SS по умолчанию `ConsoleEnabled=0`/`GuiConsoleEnabled=0` и `ConsoleEnablerMod : 0` | включить консоль (см. [HUD-индикатор, горячая клавиша и консоль](#hud-индикатор-горячая-клавиша-и-консоль)) либо использовать `runtime\status.txt` |
 
 Полезные файлы:
 
-- `ue4ss\UE4SS.log` — лог загрузки и работы мода;
-- `<Mods>\SizeScoreMod\runtime\stats.txt` — статистика нативного хука: статусы `FRAME_STATUS_*`, `outparam_mode`, `build_stamp`, `abi_ok`;
+- `ue4ss\UE4SS.log` — лог загрузки и работы мода (строки `Policy state`, `pre-hook armed`, ошибки Lua/ABI);
+- `<Mods>\SizeScoreMod\runtime\status.txt` — краткий статус без консоли: `mode`, `allowed`, `reason`, `phase`, `game_mode`, `players`, `active`, `native_hook`, `abi_ok`, `restart_kind`, `target_matches`, `sync_fail_count`, `hiders`, `last_sync_status`, `hook_never_matched` и строки `hider=...|size=...|mult=...`; обновляется каждые ~2 с;
+- `<Mods>\SizeScoreMod\runtime\stats.txt` — статистика нативного хука в формате `key=value`. **Набор ключей зависит от версии DLL** (отсутствующее поле — не ошибка). Основные ключи: `abi_ok`, `abi_status`, `abi_errors`, `restart_required`, `hook_registered`, `game_thread_guard`, `ue4ss_version`, `outparam_mode`, `last_cmd_status`, `config_gen`, `mult_gen`, `stats_seq`, `round_token`, `sync_gen`, `build_stamp`, `source_sha256`, `enabled`, `total_events`, `total_base`, `total_scaled`, `entries`, `checksum`, а также строки `entry=...` (размер/множитель/carry по игроку) и `event=...` (последние начисления). Новые сборки дополнительно пишут `instance_id`, `target_matches`, `target_skips`, `last_skip_status`, `warn_count`, `last_warn_status`, `restart_kind`, `param_sizes`, `toolset`;
 - `sizescore reset` — если очки «залипли» между раундами.
 
 ---
@@ -370,16 +414,30 @@ sizescore reset     # сбросить счётчики и накопленны�
 - **Приватные лобби и уважение к тегу «no mods»** — по умолчанию мод не работает в публичных лобби и там, где моды запрещены.
 - **Приманки наследуют множитель владельца** — это следствие игрового протокола (см. [Приманки](#приманки-decoy)).
 - **Другие игроки мод не видят** — числа, которые они получают, уже посчитаны хостом; на их стороне ничего не устанавливается.
+- **Запуск только через Steam.** Прямой запуск `PenguinHotel-Win64-Shipping.exe` (типичный шаг при отладке UE4SS) упирается в EOS-авторизацию и показывает `Failed due to invalid or missing authentication token` — игра не стартует. Запускайте через Steam или `steam.exe -applaunch 4704690 -windowed ...`; подробности диагностики — в [Если что-то не работает](#если-что-то-не-работает).
 
 ---
 
 ## Удаление
 
 ```powershell
+# удалить мод; пользовательский config.lua будет сохранён в бэкап
 .\Install-SizeScoreMod.ps1 -Uninstall
+
+# удалить мод и НЕ сохранять пользовательский config.lua (явный отказ от бэкапа)
+.\Install-SizeScoreMod.ps1 -Uninstall -KeepConfig:$false
 ```
 
-или вручную удалите папку:
+`-Uninstall` не удаляет пользовательские настройки молча:
+
+1. проверяет, что игра не запущена;
+2. если `Scripts\config.lua` **отличается от поставляемого шаблона** (то есть вы его правили), сначала копирует его в `<Mods>\SizeScoreMod.config.lua.bak` и **печатает полный путь бэкапа**; если файл совпадает с шаблоном, бэкап не создаётся (об этом тоже печатается сообщение), а при `-KeepConfig:$false` бэкап не создаётся сознательно (печатается предупреждение);
+3. удаляет папку мода вместе с `runtime\` и сообщает, сколько файлов диагностики (`stats.txt`, `config.cfg`, `multipliers.cfg`) было удалено;
+4. убирает оставшиеся от прерванных установок каталоги `.SizeScoreMod.backup.*` / `.SizeScoreMod.staging.*`; если что-то удалить не удалось — печатает пути для ручной уборки и завершается с ошибкой.
+
+Восстановить настройки после переустановки: скопируйте `<Mods>\SizeScoreMod.config.lua.bak` в `<Mods>\SizeScoreMod\Scripts\config.lua`.
+
+Вручную удалить тоже можно — но тогда бэкап `config.lua` не создаётся:
 
 ```
 <Игра>\Chameleon\Binaries\Win64\ue4ss\Mods\SizeScoreMod\
@@ -403,6 +461,8 @@ sizescore reset     # сбросить счётчики и накопленны�
 
 ### Тесты
 
+**Требования:** Windows 10/11, **Windows PowerShell 5.1** (`powershell.exe`), **MSVC x64** (Visual Studio 2019/2022/2026 или Build Tools с «Desktop development with C++») и Python 3.8+ с пакетом `lupa`. Без MSVC/Windows нативные и installer-тесты не пропускаются, а падают с явным сообщением — это осознанно: молчаливо «зелёный» прогон без нативных гейтов опаснее ошибки.
+
 ```powershell
 pip install -r .\tests\requirements.txt
 python .\tests\run_tests.py
@@ -412,30 +472,36 @@ python .\tests\run_tests.py
 
 | Блок | Содержание |
 |---|---|
-| Lua-математика (`tests\test_size_math.lua`) | 119 проверок: парсинг размеров (без ложных срабатываний на версии), валидация схемы конфига, FNV-1a, приоритеты `size_overrides`, режимы округления, `carry`, политика лобби |
-| Интеграция `main.lua` (`tests\test_main_integration.lua`) | мок UE4SS API: жизненный цикл и ретраи хуков, смена мира и HUD, кэш сессии, сверка `PlayerState`, `sizescore reload` / смена клавиш, проверка провала `WriteStats` / устаревшего `stats.txt`, деградированный режим |
+| Lua-математика (`tests\test_size_math.lua`) | 119 проверок на момент аудита (актуальное число печатает сам тест): парсинг размеров (без ложных срабатываний на версии), валидация схемы конфига, FNV-1a, приоритеты `size_overrides`, режимы округления, `carry`, политика лобби |
+| Интеграция `main.lua` (`tests\test_main_integration.lua`) | мок UE4SS API: жизненный цикл и ретраи хуков, смена мира и HUD, кэш сессии, сверка `PlayerState`, `sizescore reload` / смена клавиш, проверка провала `WriteStats` / устаревшего `stats.txt`, деградированный режим. Дополнительно `run_tests.py` проверяет, что фикстура покрывает **реальную форму настроек сессии** — обычную Lua-таблицу без `:ForEach` (AUDIT_v2 C1/L20); если такой кейс ещё не добавлен, печатается `SKIP`, а не падение |
 | Синтаксис и конфиг | синтаксическая проверка всех `*.lua` (через `lupa`) и полная схема `config_defaults.lua` |
-| Нативный код (`tests\test_native_hook.cpp`) | 13 сценариев: реальная `SizeScoreHook.dll`, лишние/переставленные `OutParms`, защита от UB/`INT32_MAX`, ошибки IPC/чексим, `CmdDisable` и многопоточный стресс-тест |
-| Регистрация UE4SS (`tests\test_ue4ss_registration.cpp`) | 4 мок-сборки `UE4SS.dll` (валидная 4.0.0.0 + `FindProperty` + `IsInGameThread`, неверная версия 5.0.0.0, несовместимый префиксный экспорт, SEH при регистрации) + проверка PE-экспортов реальной `UE4SS.dll` |
-| Установщик (`Install-SizeScoreMod.ps1`) | 5 сценариев во временных каталогах: установка, обновление с сохранением `config.lua`, отказ на устаревшей DLL (`-NoBuild`), откат всего дерева при сбое замены, `-Uninstall` |
-| Свежесть DLL (строгий режим по умолчанию) | SHA-256 `SizeScoreHook.cpp` и хеш бинарника против DLL и `SizeScoreHook.sha256` (любое расхождение — ошибка; `SIZESCORE_ALLOW_STALE_DLL=1` только для локальной диагностики) |
+| Нативный код (`tests\test_native_hook.cpp`) | 14 in-process сценариев + проверки ABI продовой `SizeScoreHook.dll` (13 сценариев на момент аудита): реальная DLL, лишние/переставленные `OutParms`, защита от UB/`INT32_MAX`, ошибки IPC/чексим, `CmdDisable`/`CmdReenable`, многопоточный стресс-тест. `run_tests.py` проверяет, что число сценариев не уменьшилось (`NATIVE SCENARIO COUNT ASSERTION OK`) |
+| Регистрация UE4SS (`tests\test_ue4ss_registration.cpp`) | 5 мок-сборок `UE4SS.dll`: валидная 4.0.0.0 + `FindProperty` + `IsInGameThread`, неверная версия 5.0.0.0, несовместимый префиксный экспорт, SEH при регистрации и отсутствие экспорта `IsInGameThread` (fail-closed, M7) |
+| Реальная `UE4SS.dll` (PE-экспорты) | Если DLL найдена, проверяются точные mangled-экспорты. Поиск: переменная окружения `UE4SS_DLL_PATH` → автопоиск игры через Steam/реестр/`libraryfolders.vdf` (можно задать `SIZESCORE_GAME_DIR`) → известный dev-путь лишь как последний fallback. Если DLL нет, печатается явный `SKIP: real UE4SS.dll not found ...`, и это видно в итоговой сводке |
+| Установщик (`Install-SizeScoreMod.ps1`) | 14 сценариев во временных каталогах: установка с проверкой реального `FileVersion` UE4SS и прокси-загрузчика, обновление с сохранением `config.lua`, отказ на устаревшей DLL (`-NoBuild`), откат всего дерева при сбое замены, `-Uninstall` с бэкапом `config.lua` и печатью пути, `-KeepConfig:$false`, конфиг = шаблон (бэкап не нужен), уборка `.SizeScoreMod.backup.*`/`.staging.*` и отчёт об удалённых `runtime\`-файлах, прерывание при запущенной игре, отказ без `UE4SS.dll`/с версией `5.0.0.0`/без прокси, **реальная авто-пересборка** устаревшей DLL, отказ при «изменён исходник, но DLL и манифест согласованы» под `-NoBuild` |
+| Свежесть DLL (строгий режим по умолчанию) | SHA-256 `SizeScoreHook.cpp` и хеш бинарника против DLL и `SizeScoreHook.sha256` (любое расхождение — ошибка). `SIZESCORE_ALLOW_STALE_DLL=1` понижает гейт до предупреждения, но печатает крупный `WARNING` и **меняет итоговую строку** на `PASSED (WITH 1 DOWNGRADE WARNING(S) - RESULTS ARE NOT RELEASE-GRADE)` — «зелёный» прогон с устаревшей DLL больше не выглядит релизным |
+| Таймауты | У каждого дочернего процесса (`build.bat`, тестовые `.exe`, PowerShell, `vcvars`) есть `timeout` (120 с для обычных, 300 с для сборок/тестов); при зависании печатается частичный stdout/stderr и прогон падает, а не висит |
 
-Ожидаемый вывод:
+Ожидаемый вывод (формат; числа `checks=` печатает сам тест — на момент аудита было 119 и 34, при расширении набора они растут):
 
 ```
-SizeMath checks=119 failures=0
+SizeMath checks=<N> failures=0
 ...
 LUA UNIT TESTS PASSED
-MainIntegration checks=34 failures=0
+MainIntegration checks=<N> failures=0
 LUA INTEGRATION TESTS PASSED
-Native hook C++ checks PASSED (13 scenarios)
-UE4SS registration C++ checks PASSED (4 modes)
+Native hook C++ checks PASSED (14 in-process scenarios + production DLL ABI checks)
+NATIVE SCENARIO COUNT ASSERTION OK (14 >= 13; 14 in-process scenarios + production DLL ABI checks)
+UE4SS registration C++ checks PASSED (5 modes)
+REAL UE4SS.dll PE EXPORTS OK (...)
 DLL source & manifest SHA-256 OK (...)
-INSTALLER TESTS PASSED (5 scenarios)
+INSTALLER TESTS PASSED (14 scenarios)
 ALL PYTHON, LUA, INSTALLER, AND NATIVE C++ TESTS PASSED
 ```
 
-Дополнительно в репозитории лежат [FULL_AUDIT.txt](FULL_AUDIT.txt) (актуальный полный аудит проекта), исторические отчёты [AUDIT.txt](AUDIT.txt) / [AUDIT_REVIEW.txt](AUDIT_REVIEW.txt) и [MODLOG.md](MODLOG.md) (журнал разработки, исправлений и проверок).
+Полезные переменные окружения для локальной диагностики: `UE4SS_DLL_PATH` / `SIZESCORE_GAME_DIR` (где искать реальную `UE4SS.dll`) и `SIZESCORE_ALLOW_STALE_DLL=1` (осознанно принять устаревшую DLL; результат помечается как не-release-grade).
+
+Дополнительно в репозитории лежат [AUDIT_v2.txt](AUDIT_v2.txt) (актуальный аудит после живого теста), [FULL_AUDIT.txt](FULL_AUDIT.txt) — **исторический снимок** (помечен в заголовке, его утверждения относятся к коду до remediation), исторические отчёты [AUDIT.txt](AUDIT.txt) / [AUDIT_REVIEW.txt](AUDIT_REVIEW.txt) и [MODLOG.md](MODLOG.md) (журнал разработки, исправлений и проверок).
 
 ---
 
@@ -454,6 +520,7 @@ SizeScoreMod/
 │   └── bin/
 │       ├── SizeScoreHook.dll       нативный пре-хук (собранная)
 │       └── SizeScoreHook.sha256    манифест хешей DLL и исходника
+│       (runtime\ создаётся при первом запуске: status.txt, stats.txt, config.cfg, multipliers.cfg)
 ├── native/
 │   ├── SizeScoreHook.cpp           исходник пре-хука
 │   └── build.bat                   сборка DLL и манифеста через MSVC
@@ -464,13 +531,29 @@ SizeScoreMod/
 │   ├── test_native_hook.cpp        тесты реальной DLL (13 сценариев)
 │   ├── test_ue4ss_registration.cpp тесты регистрации с мок-UE4SS.dll
 │   └── mock_ue4ss.cpp              мок UE4SS.dll для тестов ABI и регистрации
+├── .gitattributes                  EOL-политика (LF) и merge-драйвер graphify
 ├── graphify-out/                   граф знаний по проекту (навигация по коду)
-├── FULL_AUDIT.txt                  актуальный аудит проекта
+├── AUDIT_v2.txt                    актуальный аудит (статика + живой тест в игре)
+├── FULL_AUDIT.txt                  исторический снимок аудита (superseded)
 ├── AUDIT.txt                       исторический снимок раннего аудита
 ├── AUDIT_REVIEW.txt                исторический снимок промежуточного ревью
 ├── MODLOG.md                       журнал разработки и верификации
 └── README.md
 ```
+
+> **Про `graphify-out\graph.json`.** `.gitattributes` задаёт `* text=auto eol=lf` и merge-драйвер `graphify` для JSON-графа. Сам драйвер в репозиторий не входит — он настраивается только локально:
+> `git config merge.graphify.name "graphify JSON merge"` и `git config merge.graphify.driver "graphify merge-driver %O %A %B"`. Без драйвера git выполнит обычное текстовое слияние и при конфликте оставит маркеры (файл не испортится молча, но JSON придётся слить вручную) — это безопасный fallback, а не ошибка.
+
+---
+
+## Версии и релизы
+
+- Текущая версия — **v1.1.0** (устранены все 57 находок аудита v2).
+- История изменений: [CHANGELOG.md](CHANGELOG.md).
+- Готовые сборки (ZIP мода + установщик + отчёт аудита): [GitHub Releases](https://github.com/Nirok85/SizeScoreMod/releases).
+- Установка из релиза: скачать `SizeScoreMod-v1.1.0.zip`, распаковать папку `SizeScoreMod`
+  в `<Игра>\Chameleon\Binaries\Win64\ue4ss\Mods\`, либо запустить `Install-SizeScoreMod.ps1`
+  из архива с установщиком (он сам проверит UE4SS и разложит файлы).
 
 ---
 
