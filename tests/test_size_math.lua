@@ -1,5 +1,4 @@
--- Unit tests for SizeScoreMod pure Lua math, size parsing, rounding, and lobby policy
--- Can be run standalone if Lua 5.x is installed, or via test runner.
+-- Unit tests for SizeScoreMod pure Lua math, deterministic overrides, rounding, and fail-closed policy.
 
 local script_dir = (debug.getinfo(1, "S").source or ""):gsub("^@", ""):gsub("[/\\][^/\\]+$", "")
 if script_dir == "" then script_dir = "tests" end
@@ -45,7 +44,7 @@ assert_near(SizeMath.compute_scale_from_geometry(39.0, 0.6, 1.5), 1.5, 1e-4, "ge
 assert_near(SizeMath.compute_scale_from_geometry(58.5, nil, 1.0), 1.5, 1e-4, "geom hh 58.5")
 assert_near(SizeMath.compute_scale_from_geometry(66.3, 1.05, 1.0), 1.7, 1e-4, "geom 1.7")
 
--- 4. Dynamic multiplier resolution
+-- 4. Dynamic multiplier resolution & deterministic override precedence
 local cfg_default = { multiplier_mode = "linear_with_overrides", size_overrides = {}, min_multiplier = 0.1, max_multiplier = 10.0 }
 assert_near(SizeMath.resolve_multiplier(0.5, cfg_default), 0.5, 1e-6, "mult 0.5")
 assert_near(SizeMath.resolve_multiplier(1.0, cfg_default), 1.0, 1e-6, "mult 1.0")
@@ -53,9 +52,28 @@ assert_near(SizeMath.resolve_multiplier(1.4, cfg_default), 1.4, 1e-6, "mult 1.4"
 assert_near(SizeMath.resolve_multiplier(1.5, cfg_default), 1.5, 1e-6, "mult 1.5")
 assert_near(SizeMath.resolve_multiplier(1.7, cfg_default), 1.7, 1e-6, "mult 1.7")
 
-local cfg_ovr = { multiplier_mode = "linear_with_overrides", size_overrides = { ["0.5"] = 0.25 }, min_multiplier = 0.1, max_multiplier = 5.0 }
-assert_near(SizeMath.resolve_multiplier(0.5, cfg_ovr), 0.25, 1e-6, "override 0.5->0.25")
+local cfg_ovr = {
+    multiplier_mode = "linear_with_overrides",
+    size_overrides = {
+        ["0.5"] = 0.25,
+        ["1.25"] = 1.9,
+        ["Cube"] = 1.1,
+        ["Cube_0point5"] = 0.35,
+    },
+    min_multiplier = 0.1,
+    max_multiplier = 5.0
+}
+assert_near(SizeMath.resolve_multiplier(0.5, cfg_ovr), 0.25, 1e-6, "override numeric key 0.5->0.25")
+assert_near(SizeMath.resolve_multiplier(1.25, cfg_ovr, "Some_1.25_Body"), 1.9, 1e-6, "numeric key 1.25 matches numeric key cleanly")
 assert_near(SizeMath.resolve_multiplier(1.5, cfg_ovr), 1.5, 1e-6, "override fallback 1.5")
+-- Longest class substring wins deterministically ("Cube_0point5" over "Cube")
+assert_near(SizeMath.resolve_multiplier(0.5, cfg_ovr, "BP_Survivor_Cube_0point5_C"), 0.35, 1e-6, "longest substring Cube_0point5 beats Cube")
+-- Equal-length tie-breaker: lexicographically smaller key wins ("Alpha" < "Beta_")
+local cfg_tie = {
+    multiplier_mode = "linear_with_overrides",
+    size_overrides = { ["Beta_"] = 2.0, ["Alpha"] = 3.0 },
+}
+assert_near(SizeMath.resolve_multiplier(1.0, cfg_tie, "AlphaBeta_1point0_C"), 3.0, 1e-6, "equal-length tie-breaker lexicographic")
 
 -- 5. Exact fractional carry conservation (0.5x & 1.5x)
 local s1, c1 = SizeMath.scale_points(45, 0.5, 0.0, "carry", 0)
@@ -94,28 +112,68 @@ assert_eq(SizeMath.classify_popup_tier(26), "cyan", "26 -> cyan")
 assert_eq(SizeMath.classify_popup_tier(45), "orange", "45 -> orange")
 assert_eq(SizeMath.classify_popup_tier(67), "orange", "67 -> orange")
 
--- 7. Multiplayer session safety policy
-local p_ok, p_reason
-p_ok, p_reason = SizeMath.evaluate_session_policy({ has_session = true, is_private = false, session_tag = "SearchTag_36" }, true, cfg_default)
--- Wait: cfg_default needs enabled=true, require_private_lobby=true, respect_no_mods_tag=true
+-- 7. Multiplayer session safety policy (fail-closed!)
 local policy_cfg = { enabled = true, require_private_lobby = true, respect_no_mods_tag = true, allow_offline_solo = true }
-p_ok, p_reason = SizeMath.evaluate_session_policy({ has_session = true, is_private = false, session_tag = "SearchTag_36" }, true, policy_cfg)
+local p_ok, p_reason
+
+-- Public lobby blocked
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "active", has_session = true, settings_complete = true, is_private = false, session_tag = "SearchTag_36" }, true, policy_cfg)
 assert_eq(p_ok, false, "block public lobby")
 assert_eq(p_reason, "public_lobby_blocked", "public lobby reason")
 
-p_ok, p_reason = SizeMath.evaluate_session_policy({ has_session = true, is_private = true, session_tag = "SearchTag_37" }, true, policy_cfg)
+-- Missing IsPrivate fails closed
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "active", has_session = true, settings_complete = true, is_private = nil, session_tag = "SearchTag_36" }, true, policy_cfg)
+assert_eq(p_ok, false, "block missing IsPrivate")
+assert_eq(p_reason, "privacy_unknown_blocked", "missing IsPrivate reason")
+
+-- Missing SessionTag fails closed when respect_no_mods_tag is enabled
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "active", has_session = true, settings_complete = true, is_private = true, session_tag = nil }, true, policy_cfg)
+assert_eq(p_ok, false, "block missing SessionTag")
+assert_eq(p_reason, "session_tag_unknown_blocked", "missing SessionTag reason")
+
+-- SearchTag_37 blocked
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "active", has_session = true, settings_complete = true, is_private = true, session_tag = "SearchTag_37" }, true, policy_cfg)
 assert_eq(p_ok, false, "block no-mods SearchTag_37")
 assert_eq(p_reason, "search_tag_37_no_mods", "tag 37 reason")
 
-p_ok, p_reason = SizeMath.evaluate_session_policy({ has_session = true, is_private = true, session_tag = "SearchTag_36" }, true, policy_cfg)
+-- Subsystem/read failure fails closed
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_subsystem", has_session = false, player_count = 1 }, true, policy_cfg)
+assert_eq(p_ok, false, "block no_subsystem")
+assert_eq(p_reason, "session_inspect_failed", "no_subsystem reason")
+
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "read_error", has_session = false, player_count = 1 }, true, policy_cfg)
+assert_eq(p_ok, false, "block read_error")
+assert_eq(p_reason, "session_inspect_failed", "read_error reason")
+
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "active", has_session = true, settings_complete = false, is_private = true, session_tag = "SearchTag_36" }, true, policy_cfg)
+assert_eq(p_ok, false, "block incomplete settings")
+assert_eq(p_reason, "session_inspect_failed", "incomplete settings reason")
+
+-- Unverified multiplayer (>1 players with no_session) fails closed
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 2 }, true, policy_cfg)
+assert_eq(p_ok, false, "block multi-player without session")
+assert_eq(p_reason, "unverified_multiplayer_session", "multiplayer without session reason")
+
+-- Unknown player count fails closed
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = nil }, true, policy_cfg)
+assert_eq(p_ok, false, "block unknown player_count")
+assert_eq(p_reason, "player_count_unknown", "unknown player_count reason")
+
+-- Verified private mods lobby on host allowed
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "active", has_session = true, settings_complete = true, is_private = true, session_tag = "SearchTag_36" }, true, policy_cfg)
 assert_eq(p_ok, true, "allow private mods lobby on host")
 
-p_ok, p_reason = SizeMath.evaluate_session_policy({ has_session = true, is_private = true, session_tag = "SearchTag_36" }, false, policy_cfg)
+-- Non-authority client always blocked
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "active", has_session = true, settings_complete = true, is_private = true, session_tag = "SearchTag_36" }, false, policy_cfg)
 assert_eq(p_ok, false, "clients do not scale")
 assert_eq(p_reason, "not_authority", "client authority check")
 
-p_ok, p_reason = SizeMath.evaluate_session_policy({ has_session = false }, true, policy_cfg)
-assert_eq(p_ok, true, "allow offline listen host")
+-- True solo offline local host allowed when allow_offline_solo = true, blocked when false
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 1 }, true, policy_cfg)
+assert_eq(p_ok, true, "allow solo offline listen host")
+local policy_no_solo = { enabled = true, require_private_lobby = true, respect_no_mods_tag = true, allow_offline_solo = false }
+p_ok, p_reason = SizeMath.evaluate_session_policy({ state = "no_session", has_session = false, player_count = 1 }, true, policy_no_solo)
+assert_eq(p_ok, false, "block solo when allow_offline_solo=false")
 
 print(string.format("SizeMath checks=%d failures=%d", checks, failures))
 if failures > 0 then os.exit(1) end

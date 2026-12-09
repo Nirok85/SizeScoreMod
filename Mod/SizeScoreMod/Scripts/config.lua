@@ -32,15 +32,19 @@ return {
     -- Minimum points when base_points > 0 (0 preserves exact carry conservation for 1-point micro-ticks)
     min_points = 0,
 
-    -- Decoy point multiplier:
-    --   "same": decoys earn points using their owner hider's active body size multiplier
-    --   number (e.g., 1.0): fixed multiplier override
-    decoy_multiplier = "same",
+    -- Note on decoys: in MECCHA CHAMELEON, the Hunter merges direct sightings and decoy
+    -- sightings into SendTargetInView[OwnerPlayerState] before calling AddtoViewDatas(Server),
+    -- so decoys automatically use their owner hider's active size multiplier.
 
-    -- Multiplayer session policy gates
-    require_private_lobby = true,   -- Disable in public matchmaking lobbies (IsPrivate == false)
-    respect_no_mods_tag = true,     -- Disable when host session carries SearchTag_37 ("no mods")
-    allow_offline_solo = true,      -- Allow when running local/listen solo without Steam online session
+    -- Multiplayer session policy gates (fail-closed when online/multiplayer metadata cannot be verified)
+    require_private_lobby = true,   -- Require IsPrivate == true in online lobbies
+    respect_no_mods_tag = true,     -- Require valid SessionTag without SearchTag_37 ("no mods")
+    allow_offline_solo = true,      -- Allow strictly single-player local/listen sessions (<= 1 player, no online session)
+
+    -- Safety fallback when bin/SizeScoreHook.dll cannot load:
+    --   false (recommended): disable scaling rather than desyncing WBP_LookPoint popups/trails from LookState
+    --   true: opt into DEGRADED LookState-only Lua post-hook (popups/SFX/trails remain unscaled)
+    allow_degraded_fallback = false,
 
     -- Client/Host HUD indicator (visible during active matches on Host / Authority when mod is active)
     show_hud_badge = true,

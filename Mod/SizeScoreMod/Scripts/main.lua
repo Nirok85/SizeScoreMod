@@ -30,10 +30,10 @@ local function load_config()
             max_multiplier = 10.0,
             rounding = "carry",
             min_points = 0,
-            decoy_multiplier = "same",
             require_private_lobby = true,
             respect_no_mods_tag = true,
             allow_offline_solo = true,
+            allow_degraded_fallback = false,
             show_hud_badge = true,
             hud_offset_x = 24,
             hud_offset_y = 22,
@@ -81,6 +81,8 @@ local State = {
     RuntimeEnabled = true,
     Native = {
         Loaded = false,
+        AbiOk = false,
+        AbiStatus = "uninitialized",
         EnsureHook = nil,
         Configure = nil,
         SyncMultipliers = nil,
@@ -89,10 +91,11 @@ local State = {
     },
     Hooked = {},
     DegradedMode = false,
+    FallbackDisabledReason = nil,
     ClassSizeMap = {},
     VariationsLoaded = false,
     LastSizeByPS = {},       -- [psHex] = { size, mult, class_name, label }
-    FallbackCarry = {},      -- [psHex] = float (only in DegradedMode)
+    FallbackCarry = {},      -- [psHex] = float (only in explicit DegradedMode)
     RoundToken = 1,
     LastWorldAddr = nil,
     LastMainPhase = -1,
@@ -107,27 +110,52 @@ local State = {
         Text = nil,
         WorldAddr = nil,
         LastText = "",
-        LastVis = nil,
+        LastColorSig = "",
     },
     HotkeyBound = false,
     LoopRunning = false,
 }
+
+local function read_native_stats_status()
+    local sf = io.open(MOD_ROOT .. "\\runtime\\stats.txt", "r")
+    if not sf then return nil end
+    local res = {}
+    for line in sf:lines() do
+        local k, v = line:match("^([^=]+)=(.*)$")
+        if k then res[k] = v end
+    end
+    sf:close()
+    return res
+end
+
+local function handle_native_unavailable(reason)
+    State.Native.Loaded = false
+    State.Native.AbiOk = false
+    State.Native.AbiStatus = reason
+    if Config.allow_degraded_fallback == true then
+        State.DegradedMode = true
+        State.FallbackDisabledReason = nil
+        log("WARNING: Native pre-hook unavailable (" .. tostring(reason) .. "); DEGRADED LookState-only fallback enabled via config (popups/SFX/trails remain unscaled).")
+    else
+        State.DegradedMode = false
+        State.FallbackDisabledReason = "native_hook_unavailable:" .. tostring(reason)
+        log("ERROR: Native pre-hook unavailable (" .. tostring(reason) .. "); scaling DISABLED to avoid desynced popups/trails (set allow_degraded_fallback=true to opt into LookState-only mode).")
+    end
+end
 
 -- Load native pre-hook companion DLL
 local function init_native_hook()
     local dll_path = MOD_ROOT .. "\\bin\\SizeScoreHook.dll"
     local f = io.open(dll_path, "rb")
     if not f then
-        log("WARNING: Native pre-hook DLL missing at " .. dll_path .. "; using degraded post-hook fallback.")
-        State.DegradedMode = true
+        handle_native_unavailable("dll_missing")
         return false
     end
     f:close()
 
     local ensure_fn, err = package.loadlib(dll_path, "CmdEnsureHook")
     if not ensure_fn then
-        log("WARNING: Failed loading SizeScoreHook.dll (" .. tostring(err) .. "); using degraded post-hook fallback.")
-        State.DegradedMode = true
+        handle_native_unavailable("loadlib_failed:" .. tostring(err))
         return false
     end
 
@@ -150,20 +178,30 @@ local function init_native_hook()
     end
 
     if not ok_syms then
-        State.DegradedMode = true
+        handle_native_unavailable("missing_exports")
         return false
     end
 
     local ok_call, call_err = pcall(ensure_fn)
     if not ok_call then
-        log("WARNING: CmdEnsureHook error: " .. tostring(call_err))
-        State.DegradedMode = true
+        handle_native_unavailable("ensure_hook_error:" .. tostring(call_err))
+        return false
+    end
+
+    pcall(State.Native.WriteStats)
+    local st = read_native_stats_status()
+    if not st or st.hook_registered ~= "1" or st.abi_ok ~= "1" then
+        local st_reason = (st and st.abi_status) or "hook_registration_failed"
+        handle_native_unavailable(st_reason)
         return false
     end
 
     State.Native.Loaded = true
+    State.Native.AbiOk = true
+    State.Native.AbiStatus = st.abi_status or "ok"
     State.DegradedMode = false
-    log("Native ProcessLocalScriptFunction pre-hook armed (" .. dll_path .. ").")
+    State.FallbackDisabledReason = nil
+    log(string.format("Native ProcessLocalScriptFunction pre-hook armed (ue4ss=%s, abi=%s).", tostring(st.ue4ss_version or "?"), State.Native.AbiStatus))
     return true
 end
 
@@ -204,30 +242,54 @@ local function check_has_authority(gs)
     return ok and auth == true
 end
 
-local function read_session_info()
+local function read_session_info(gs)
     local info = {
+        state = "no_subsystem",
         has_session = false,
+        settings_complete = nil,
+        player_count = nil,
         is_private = nil,
         session_tag = nil,
         supports_mods = nil,
     }
+    if is_valid(gs) and gs.PlayerArray then
+        local ok_cnt, cnt = pcall(function() return gs.PlayerArray:GetArrayNum() end)
+        if ok_cnt and type(cnt) == "number" then
+            info.player_count = cnt
+        end
+    end
+
     local sub = FindFirstOf("OnlineSessionSubsystem")
-    if not is_valid(sub) then return info end
+    if not is_valid(sub) then
+        info.state = "no_subsystem"
+        return info
+    end
 
     local ok_res, res = pcall(function() return sub:GetSessionSettings(FName("Default")) end)
-    if not ok_res or not is_valid(res) then return info end
+    if not ok_res then
+        info.state = "read_error"
+        return info
+    end
+    if not is_valid(res) then
+        info.state = "no_session"
+        return info
+    end
 
     local ok_val, val = pcall(function() return res:GetValue() end)
-    if not ok_val or not val then return info end
+    if not ok_val or not val then
+        info.state = "read_error"
+        return info
+    end
 
+    info.state = "active"
     info.has_session = true
+    info.settings_complete = false
     local lib = StaticFindObject("/Script/OnlineSubsystemBlueprints.Default__RedpointOSSv1BlueprintFunctionLibrary")
-    pcall(function()
+    local ok_iter = pcall(function()
         local settings = val.Settings
         if settings and settings.ForEach then
             settings:ForEach(function(k, v)
-                local key_name = ""
-                pcall(function() key_name = k:get():ToString() end)
+                local key_name = k:get():ToString()
                 local v_str = ""
                 if is_valid(lib) then
                     pcall(function() v_str = lib:Conv_FOnlineSessionSettingBPToString(v:get()):ToString() end)
@@ -245,8 +307,12 @@ local function read_session_info()
                     end
                 end
             end)
+            info.settings_complete = true
         end
     end)
+    if not ok_iter then
+        info.settings_complete = false
+    end
     return info
 end
 
@@ -474,7 +540,7 @@ local function destroy_hud()
     State.Hud.Text = nil
     State.Hud.WorldAddr = nil
     State.Hud.LastText = ""
-    State.Hud.LastVis = nil
+    State.Hud.LastColorSig = ""
 end
 
 local function ensure_hud(pc, world)
@@ -526,7 +592,7 @@ local function ensure_hud(pc, world)
     return ok and is_valid(State.Hud.Widget)
 end
 
-local function update_hud(gs, pc, world, phase, active)
+local function update_hud(gs, pc, world, phase, mode_valid, allowed, active)
     if not Config.show_hud_badge or not is_valid(gs) or not is_valid(pc) then
         if is_valid(State.Hud.Widget) then
             pcall(function() State.Hud.Widget:SetVisibility(2) end) -- Collapsed
@@ -542,7 +608,6 @@ local function update_hud(gs, pc, world, phase, active)
         return
     end
 
-    -- Show during Hide(1), Search(2), Result(3); hide in lobby waiting/pre-start unless actively testing
     local should_show = (phase == 1 or phase == 2 or phase == 3)
     if not should_show then
         if is_valid(State.Hud.Widget) then
@@ -557,14 +622,33 @@ local function update_hud(gs, pc, world, phase, active)
     local text_str = ""
     local col = { R = 0.90, G = 0.95, B = 1.0, A = 1.0 }
 
-    if not active then
+    local my_pawn = nil
+    pcall(function() my_pawn = pc.Pawn end)
+    local my_ps_hex = addr_hex(pc.PlayerState)
+    local info = my_ps_hex and State.LastSizeByPS[my_ps_hex] or nil
+    local count = 0
+    for _ in pairs(State.LastSizeByPS) do count = count + 1 end
+
+    if not allowed then
         text_str = string.format("SizeScore: OFF (%s)", tostring(State.PolicyReason))
-        col = { R = 0.85, G = 0.45, B = 0.45, A = 1.0 }
-    else
-        local my_pawn = nil
-        pcall(function() my_pawn = pc.Pawn end)
-        local my_ps_hex = addr_hex(pc.PlayerState)
-        local info = my_ps_hex and State.LastSizeByPS[my_ps_hex] or nil
+        col = { R = 0.88, G = 0.42, B = 0.42, A = 1.0 }
+    elseif State.DegradedMode then
+        text_str = "SizeScore: DEGRADED (LookState only)"
+        col = { R = 0.95, G = 0.78, B = 0.28, A = 1.0 }
+    elseif not mode_valid then
+        text_str = "SizeScore: IDLE (Mode N/A)"
+        col = { R = 0.70, G = 0.74, B = 0.80, A = 1.0 }
+    elseif phase == 1 then
+        if is_valid(my_pawn) and is_survivor_pawn(my_pawn) and info then
+            text_str = string.format("Size x%.2g  |  Ready (x%.2g)", info.size, info.mult)
+        else
+            text_str = string.format("SizeScore: READY (%d hiders)", count)
+        end
+        col = { R = 0.55, G = 0.82, B = 1.0, A = 1.0 }
+    elseif phase == 3 then
+        text_str = "SizeScore: ROUND END"
+        col = { R = 0.76, G = 0.80, B = 0.86, A = 1.0 }
+    elseif active then
         if is_valid(my_pawn) and is_survivor_pawn(my_pawn) and info then
             text_str = string.format("Size x%.2g  |  Score x%.2g", info.size, info.mult)
             if info.mult < 0.99 then
@@ -575,19 +659,22 @@ local function update_hud(gs, pc, world, phase, active)
                 col = { R = 0.92, G = 0.96, B = 1.0, A = 1.0 }
             end
         else
-            local count = 0
-            for _ in pairs(State.LastSizeByPS) do count = count + 1 end
-            text_str = string.format("SizeScore: ON (%d hiders)", count)
+            text_str = string.format("SizeScore: ACTIVE (%d hiders)", count)
             col = { R = 0.45, G = 0.85, B = 1.0, A = 1.0 }
         end
+    else
+        text_str = string.format("SizeScore: IDLE (%s)", tostring(State.PolicyReason))
+        col = { R = 0.70, G = 0.74, B = 0.80, A = 1.0 }
     end
 
+    local color_sig = string.format("%.2f,%.2f,%.2f,%.2f", col.R, col.G, col.B, col.A)
     if text_str ~= State.Hud.LastText then
         State.Hud.LastText = text_str
-        pcall(function()
-            State.Hud.Text:SetText(FText(text_str))
-            State.Hud.Text:SetColorAndOpacity({ SpecifiedColor = col, ColorUseRule = 0 })
-        end)
+        pcall(function() State.Hud.Text:SetText(FText(text_str)) end)
+    end
+    if color_sig ~= State.Hud.LastColorSig then
+        State.Hud.LastColorSig = color_sig
+        pcall(function() State.Hud.Text:SetColorAndOpacity({ SpecifiedColor = col, ColorUseRule = 0 }) end)
     end
 end
 
@@ -608,7 +695,7 @@ local function sync_state(force)
             push_native_config(0)
             push_native_multipliers(0)
         end
-        update_hud(nil, pc, world, -1, false)
+        update_hud(nil, pc, world, -1, false, false, false)
         return
     end
 
@@ -625,6 +712,13 @@ local function sync_state(force)
         load_variations_from_gs(gs)
     end
 
+    if State.Native.Loaded then
+        local st = read_native_stats_status()
+        if st and st.abi_ok == "0" then
+            handle_native_unavailable("runtime_abi:" .. tostring(st.abi_status or "error"))
+        end
+    end
+
     local phase = -1
     local mode = -1
     pcall(function() phase = gs.MainGamePhase end)
@@ -637,12 +731,16 @@ local function sync_state(force)
     State.LastMainPhase = phase
 
     local has_auth = check_has_authority(gs)
-    local session_info = read_session_info()
+    local session_info = read_session_info(gs)
     local runtime_cfg = {}
     for k, v in pairs(Config) do runtime_cfg[k] = v end
     runtime_cfg.enabled = (Config.enabled ~= false) and State.RuntimeEnabled
 
     local allowed, reason = SizeMath.evaluate_session_policy(session_info, has_auth, runtime_cfg)
+    if allowed and State.FallbackDisabledReason then
+        allowed = false
+        reason = State.FallbackDisabledReason
+    end
     State.PolicyAllowed = allowed
     State.PolicyReason = reason
     if reason ~= State.LastPolicyLog then
@@ -654,21 +752,23 @@ local function sync_state(force)
 
     local mode_valid = (mode == 0 or mode == 1 or mode == 3 or mode == 4)
     local active = allowed and (phase == 2) and mode_valid
-    local enabled_flag = active and 1 or 0
+    local enabled_flag = (active and State.Native.Loaded and State.Native.AbiOk) and 1 or 0
 
     push_native_config(enabled_flag)
     push_native_multipliers(enabled_flag)
-    update_hud(gs, pc, world, phase, allowed)
+    update_hud(gs, pc, world, phase, mode_valid, allowed, active)
 end
 
--- Degraded fallback ONLY if native DLL could not load
+-- Degraded fallback ONLY when allow_degraded_fallback = true and native DLL cannot load
 local function register_degraded_post_hook()
-    if State.Hooked.DegradedPost then return end
+    if not State.DegradedMode or Config.allow_degraded_fallback ~= true or State.Hooked.DegradedPost then
+        return
+    end
     local path = "/Game/BluePrints/cLeon/BP_FirstPersonCharacter_cLeon_Character_Hunter.BP_FirstPersonCharacter_cLeon_Character_Hunter_C:AddtoViewDatas(Server)"
     if not is_valid(StaticFindObject(path)) then return end
     local ok = pcall(function()
         RegisterHook(path, function(self, PlayerStates, Points)
-            if not State.DegradedMode or not State.RuntimeEnabled then return end
+            if not State.DegradedMode or Config.allow_degraded_fallback ~= true or not State.RuntimeEnabled then return end
             local gs = get_game_state()
             if not gs or not check_has_authority(gs) or not State.PolicyAllowed then return end
             if gs.MainGamePhase ~= 2 then return end
@@ -775,13 +875,20 @@ local function register_controls()
             end
             local sub = args and args[1] and tostring(args[1]):lower() or "status"
             if sub == "toggle" then
-                ExecuteInGameThread(toggle_runtime)
-                reply("SizeScoreMod toggled: " .. tostring(not State.RuntimeEnabled))
+                ExecuteInGameThread(function()
+                    toggle_runtime()
+                    reply("SizeScoreMod toggled: " .. (State.RuntimeEnabled and "enabled" or "disabled"))
+                end)
                 return true
             elseif sub == "reload" then
-                load_config()
-                ExecuteInGameThread(function() sync_state(true) end)
-                reply("SizeScoreMod config reloaded.")
+                ExecuteInGameThread(function()
+                    load_config()
+                    if not State.Native.Loaded then
+                        init_native_hook()
+                    end
+                    sync_state(true)
+                    reply("SizeScoreMod config reloaded.")
+                end)
                 return true
             elseif sub == "reset" then
                 ExecuteInGameThread(function()
@@ -789,16 +896,17 @@ local function register_controls()
                     State.FallbackCarry = {}
                     if State.Native.Loaded then pcall(State.Native.ResetStats) end
                     sync_state(true)
+                    reply("SizeScoreMod round stats/carries reset.")
                 end)
-                reply("SizeScoreMod round stats/carries reset.")
                 return true
             else
                 ExecuteInGameThread(function()
                     sync_state(true)
                     if State.Native.Loaded then pcall(State.Native.WriteStats) end
+                    local mode_lbl = State.DegradedMode and "degraded-posthook"
+                        or (State.Native.Loaded and "native-prehook" or "disabled-no-native")
                     reply(string.format("mode=%s allowed=%s (%s) round=%d",
-                        State.DegradedMode and "degraded-posthook" or "native-prehook",
-                        tostring(State.PolicyAllowed), tostring(State.PolicyReason), State.RoundToken))
+                        mode_lbl, tostring(State.PolicyAllowed), tostring(State.PolicyReason), State.RoundToken))
                     for ps_hex, info in pairs(State.LastSizeByPS) do
                         reply(string.format("  ps=%s name=%s size=%.2f mult=%.2f", ps_hex, info.label, info.size, info.mult))
                     end

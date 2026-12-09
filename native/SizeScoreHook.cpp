@@ -55,6 +55,10 @@ static volatile uint64_t g_ps_prop = 0;
 static volatile uint64_t g_pts_prop = 0;
 static volatile LONG g_enabled = 0;
 static volatile LONG g_registered = 0;
+static volatile LONG g_abi_ok = 0;
+static volatile LONG g_abi_errors = 0;
+static char g_abi_status[64] = "not_initialized";
+static char g_ue4ss_version[64] = "unknown";
 
 static int g_round_mode = ROUND_CARRY;
 static int32_t g_min_points = 0;
@@ -70,6 +74,50 @@ static int64_t g_total_scaled = 0;
 static RecentEvent g_recent[16];
 static int g_recent_head = 0;
 static int g_recent_count = 0;
+
+static bool is_canonical_ptr(const void* p) {
+    uint64_t a = (uint64_t)p;
+    return a >= 0x10000ULL && a <= 0x00007FFFFFFFFFFFULL;
+}
+
+static bool is_valid_mem(const void* ptr, size_t bytes, bool need_write) {
+    if (!is_canonical_ptr(ptr) || bytes == 0) return false;
+    uint64_t start = (uint64_t)ptr;
+    uint64_t end = start + bytes;
+    if (end < start || end > 0x00007FFFFFFFFFFFULL) return false;
+
+    uint64_t cur = start;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery((LPCVOID)cur, &mbi, sizeof(mbi)) == 0) return false;
+        if (mbi.State != MEM_COMMIT) return false;
+        DWORD prot = mbi.Protect;
+        if ((prot & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+        DWORD base_prot = prot & 0xFF;
+        if (need_write) {
+            if (base_prot != PAGE_READWRITE && base_prot != PAGE_WRITECOPY &&
+                base_prot != PAGE_EXECUTE_READWRITE && base_prot != PAGE_EXECUTE_WRITECOPY) {
+                return false;
+            }
+        } else {
+            if (base_prot != PAGE_READONLY && base_prot != PAGE_READWRITE && base_prot != PAGE_WRITECOPY &&
+                base_prot != PAGE_EXECUTE_READ && base_prot != PAGE_EXECUTE_READWRITE && base_prot != PAGE_EXECUTE_WRITECOPY) {
+                return false;
+            }
+        }
+        uint64_t region_end = (uint64_t)mbi.BaseAddress + (uint64_t)mbi.RegionSize;
+        if (region_end <= cur) return false;
+        cur = region_end;
+    }
+    return true;
+}
+
+static void set_abi_status(const char* status, LONG ok_flag) {
+    AcquireSRWLockExclusive(&g_lock);
+    strncpy_s(g_abi_status, sizeof(g_abi_status), status, _TRUNCATE);
+    ReleaseSRWLockExclusive(&g_lock);
+    InterlockedExchange(&g_abi_ok, ok_flag);
+}
 
 static void make_runtime_path(wchar_t* out, size_t cap, const wchar_t* filename) {
     swprintf_s(out, cap, L"%ls\\runtime\\%ls", g_mod_root, filename);
@@ -162,52 +210,145 @@ static PlayerEntry* find_entry(uint64_t ps_addr) {
     return nullptr;
 }
 
-static void OnPreProcessLocalScript(void* ctx, void*& frame_ref, void* res) {
-    (void)ctx;
+enum FrameExtractStatus {
+    FRAME_STATUS_SKIP = 0,
+    FRAME_STATUS_OK = 1,
+    FRAME_STATUS_OK_EMPTY = 2,
+    FRAME_STATUS_ERR_FRAME_MEM = -1,
+    FRAME_STATUS_ERR_OBJECT_MISMATCH = -2,
+    FRAME_STATUS_ERR_OUTPARMS_MEM = -3,
+    FRAME_STATUS_ERR_ARRAY_BOUNDS = -4,
+    FRAME_STATUS_ERR_ARRAY_DATA = -5,
+    FRAME_STATUS_ERR_BAD_PS_PTR = -6,
+    FRAME_STATUS_ERR_SEH_FAULT = -7
+};
+
+static int extract_and_validate_frame_seh(
+    void* ctx,
+    uint64_t* q,
+    uint64_t target_fn,
+    uint64_t ps_prop,
+    uint64_t pts_prop,
+    FScriptArray** out_ps_arr,
+    FScriptArray** out_pts_arr,
+    const char** out_err_msg
+) {
+    __try {
+        if (!is_valid_mem(q, 0x88, false)) {
+            *out_err_msg = "fframe_unreadable";
+            return FRAME_STATUS_ERR_FRAME_MEM;
+        }
+        if (q[2] != target_fn) {
+            return FRAME_STATUS_SKIP;
+        }
+        if (!is_canonical_ptr(ctx) || q[3] != (uint64_t)ctx) {
+            *out_err_msg = "fframe_object_mismatch";
+            return FRAME_STATUS_ERR_OBJECT_MISMATCH;
+        }
+
+        uint8_t* locals = (uint8_t*)q[5];       // +0x28 = Locals
+        FOutParmRec* out = (FOutParmRec*)q[16]; // +0x80 = OutParms
+
+        FScriptArray* ps_arr = nullptr;
+        FScriptArray* pts_arr = nullptr;
+
+        if (out) {
+            int idx = 0;
+            for (FOutParmRec* cur = out; cur && idx < 4; cur = cur->Next, idx++) {
+                if (!is_valid_mem(cur, sizeof(FOutParmRec), false)) {
+                    *out_err_msg = "outparms_unreadable";
+                    return FRAME_STATUS_ERR_OUTPARMS_MEM;
+                }
+                if (!cur->PropAddr || !is_valid_mem(cur->PropAddr, sizeof(FScriptArray), false)) continue;
+                if (ps_prop && (uint64_t)cur->Property == ps_prop) {
+                    ps_arr = (FScriptArray*)cur->PropAddr;
+                } else if (pts_prop && (uint64_t)cur->Property == pts_prop) {
+                    pts_arr = (FScriptArray*)cur->PropAddr;
+                } else if (idx == 0 && !ps_arr) {
+                    ps_arr = (FScriptArray*)cur->PropAddr;
+                } else if (idx == 1 && !pts_arr) {
+                    pts_arr = (FScriptArray*)cur->PropAddr;
+                }
+            }
+        }
+
+        if ((!ps_arr || !pts_arr) && locals && is_valid_mem(locals, 0x20, false)) {
+            if (!ps_arr) ps_arr = (FScriptArray*)(locals + 0x00);
+            if (!pts_arr) pts_arr = (FScriptArray*)(locals + 0x10);
+        }
+
+        if (!ps_arr || !pts_arr) {
+            *out_err_msg = "missing_param_arrays";
+            return FRAME_STATUS_ERR_ARRAY_BOUNDS;
+        }
+
+        int32_t ps_num = ps_arr->Num;
+        int32_t ps_max = ps_arr->Max;
+        int32_t pt_num = pts_arr->Num;
+        int32_t pt_max = pts_arr->Max;
+
+        if (ps_num < 0 || ps_num > ps_max || ps_max > 1024 ||
+            pt_num < 0 || pt_num > pt_max || pt_max > 1024 ||
+            ps_num != pt_num) {
+            *out_err_msg = "array_bounds_mismatch";
+            return FRAME_STATUS_ERR_ARRAY_BOUNDS;
+        }
+
+        if (pt_num == 0) {
+            return FRAME_STATUS_OK_EMPTY;
+        }
+
+        if (!is_valid_mem(ps_arr->Data, sizeof(uint64_t) * (size_t)pt_num, false) ||
+            !is_valid_mem(pts_arr->Data, sizeof(int32_t) * (size_t)pt_num, true)) {
+            *out_err_msg = "array_data_unwritable";
+            return FRAME_STATUS_ERR_ARRAY_DATA;
+        }
+
+        uint64_t* ps_data = (uint64_t*)ps_arr->Data;
+        int32_t check_count = pt_num < 4 ? pt_num : 4;
+        for (int32_t i = 0; i < check_count; i++) {
+            uint64_t p = ps_data[i];
+            if (p != 0 && ((p & 7ULL) != 0 || !is_valid_mem((const void*)p, 16, false))) {
+                *out_err_msg = "bad_playerstate_ptr";
+                return FRAME_STATUS_ERR_BAD_PS_PTR;
+            }
+        }
+
+        *out_ps_arr = ps_arr;
+        *out_pts_arr = pts_arr;
+        return FRAME_STATUS_OK;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out_err_msg = "seh_exception";
+        return FRAME_STATUS_ERR_SEH_FAULT;
+    }
+}
+
+static int process_frame_core(void* ctx, uint64_t* q, void* res) {
     (void)res;
-    if (!g_enabled) return;
+    if (!g_enabled) return FRAME_STATUS_SKIP;
 
     uint64_t target_fn = g_hunter_fn;
-    if (!target_fn) return;
-
-    uint64_t* q = (uint64_t*)&frame_ref;
-    if (q[2] != target_fn) return; // Fast pointer compare (+0x10 = UFunction* Node)
-
-    uint8_t* locals = (uint8_t*)q[5];       // +0x28 = Locals
-    FOutParmRec* out = (FOutParmRec*)q[16]; // +0x80 = OutParms
+    if (!target_fn) return FRAME_STATUS_SKIP;
 
     FScriptArray* ps_arr = nullptr;
     FScriptArray* pts_arr = nullptr;
+    const char* err_msg = nullptr;
 
-    uint64_t ps_prop = g_ps_prop;
-    uint64_t pts_prop = g_pts_prop;
+    int status = extract_and_validate_frame_seh(
+        ctx, q, target_fn, g_ps_prop, g_pts_prop, &ps_arr, &pts_arr, &err_msg
+    );
 
-    int idx = 0;
-    for (FOutParmRec* cur = out; cur && idx < 4 && !IsBadReadPtr(cur, sizeof(FOutParmRec)); cur = cur->Next, idx++) {
-        if (!cur->PropAddr || IsBadReadPtr(cur->PropAddr, sizeof(FScriptArray))) continue;
-        if (ps_prop && (uint64_t)cur->Property == ps_prop) {
-            ps_arr = (FScriptArray*)cur->PropAddr;
-        } else if (pts_prop && (uint64_t)cur->Property == pts_prop) {
-            pts_arr = (FScriptArray*)cur->PropAddr;
-        } else if (idx == 0 && !ps_arr) {
-            ps_arr = (FScriptArray*)cur->PropAddr;
-        } else if (idx == 1 && !pts_arr) {
-            pts_arr = (FScriptArray*)cur->PropAddr;
-        }
+    if (status < 0) {
+        InterlockedIncrement(&g_abi_errors);
+        InterlockedExchange(&g_enabled, 0);
+        set_abi_status(err_msg ? err_msg : "frame_abi_error", 0);
+        return status;
+    }
+    if (status != FRAME_STATUS_OK) {
+        return status;
     }
 
-    if ((!ps_arr || !pts_arr) && locals && !IsBadReadPtr(locals, 0x20)) {
-        if (!ps_arr) ps_arr = (FScriptArray*)(locals + 0x00);
-        if (!pts_arr) pts_arr = (FScriptArray*)(locals + 0x10);
-    }
-
-    if (!ps_arr || !pts_arr) return;
     int32_t n = pts_arr->Num;
-    if (n <= 0 || n > 64 || ps_arr->Num != n) return;
-    if (!ps_arr->Data || !pts_arr->Data) return;
-    if (IsBadReadPtr(ps_arr->Data, sizeof(uint64_t) * n)) return;
-    if (IsBadWritePtr(pts_arr->Data, sizeof(int32_t) * n)) return;
-
     uint64_t* ps_data = (uint64_t*)ps_arr->Data;
     int32_t* pts_data = (int32_t*)pts_arr->Data;
 
@@ -236,9 +377,45 @@ static void OnPreProcessLocalScript(void* ctx, void*& frame_ref, void* res) {
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
+    return FRAME_STATUS_OK;
+}
+
+static void OnPreProcessLocalScript(void* ctx, void*& frame_ref, void* res) {
+    if (!g_enabled) return;
+    process_frame_core(ctx, (uint64_t*)&frame_ref, res);
+}
+
+__declspec(dllexport) int32_t __cdecl SizeScoreTestEvaluateFrame(void* ctx, void* frame_ptr, void* res) {
+    return (int32_t)process_frame_core(ctx, (uint64_t*)frame_ptr, res);
 }
 
 typedef void (*FnRegPLS)(std::function<void(void*, void*&, void*)>);
+
+static void read_ue4ss_version(HMODULE ue4ss) {
+    wchar_t mod_path[MAX_PATH] = {0};
+    if (!ue4ss || GetModuleFileNameW(ue4ss, mod_path, MAX_PATH) == 0) return;
+    DWORD handle = 0;
+    DWORD sz = GetFileVersionInfoSizeW(mod_path, &handle);
+    if (sz == 0 || sz > 65536) return;
+    void* buf = malloc(sz);
+    if (!buf) return;
+    if (GetFileVersionInfoW(mod_path, 0, sz, buf)) {
+        VS_FIXEDFILEINFO* ffi = nullptr;
+        UINT len = 0;
+        if (VerQueryValueW(buf, L"\\", (LPVOID*)&ffi, &len) && ffi && len >= sizeof(VS_FIXEDFILEINFO)) {
+            sprintf_s(
+                g_ue4ss_version,
+                sizeof(g_ue4ss_version),
+                "%u.%u.%u.%u",
+                HIWORD(ffi->dwFileVersionMS),
+                LOWORD(ffi->dwFileVersionMS),
+                HIWORD(ffi->dwFileVersionLS),
+                LOWORD(ffi->dwFileVersionLS)
+            );
+        }
+    }
+    free(buf);
+}
 
 __declspec(dllexport) int CmdEnsureHook(void* L) {
     (void)L;
@@ -248,17 +425,21 @@ __declspec(dllexport) int CmdEnsureHook(void* L) {
     HMODULE ue4ss = GetModuleHandleA("UE4SS.dll");
     if (!ue4ss) {
         InterlockedExchange(&g_registered, 0);
+        set_abi_status("missing_ue4ss_dll", 0);
         return 0;
     }
+    read_ue4ss_version(ue4ss);
     FnRegPLS reg_pls = (FnRegPLS)GetProcAddress(
         ue4ss,
         "?RegisterProcessLocalScriptFunctionPreCallback@Hook@Unreal@RC@@YAXV?$function@$$A6AXPEAVUObject@Unreal@RC@@AEAUFFrame@23@PEAX@Z@std@@@Z"
     );
     if (!reg_pls) {
         InterlockedExchange(&g_registered, 0);
+        set_abi_status("missing_pre_pls_export", 0);
         return 0;
     }
     reg_pls(std::function<void(void*, void*&, void*)>(OnPreProcessLocalScript));
+    set_abi_status("ok", 1);
     return 0;
 }
 
@@ -429,6 +610,10 @@ __declspec(dllexport) int CmdWriteStats(void* L) {
 
     AcquireSRWLockShared(&g_lock);
     fprintf(f, "hook_registered=%ld\n", g_registered);
+    fprintf(f, "abi_ok=%ld\n", g_abi_ok);
+    fprintf(f, "abi_errors=%ld\n", g_abi_errors);
+    fprintf(f, "abi_status=%s\n", g_abi_status);
+    fprintf(f, "ue4ss_version=%s\n", g_ue4ss_version);
     fprintf(f, "enabled=%ld\n", g_enabled);
     fprintf(f, "round_token=%llu\n", (unsigned long long)g_round_token);
     fprintf(f, "sync_gen=%llu\n", (unsigned long long)g_sync_gen);

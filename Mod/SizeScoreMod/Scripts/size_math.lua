@@ -96,11 +96,24 @@ function M.resolve_multiplier(size_val, cfg, class_name)
     local mult = nil
     if mode ~= "linear" then
         if type(class_name) == "string" and class_name ~= "" then
+            -- Collect deterministic non-numeric class substring overrides:
+            -- longest pattern first, lexicographical tie-breaker.
+            local matches = {}
             for pat, val in pairs(overrides) do
-                if type(pat) == "string" and type(val) == "number" and #pat > 3 and class_name:find(pat, 1, true) then
-                    mult = val
-                    break
+                if type(pat) == "string" and type(val) == "number" and tonumber(pat) == nil and pat ~= "" then
+                    if class_name:find(pat, 1, true) then
+                        table.insert(matches, { pat = pat, val = val })
+                    end
                 end
+            end
+            if #matches > 0 then
+                table.sort(matches, function(a, b)
+                    if #a.pat ~= #b.pat then
+                        return #a.pat > #b.pat
+                    end
+                    return a.pat < b.pat
+                end)
+                mult = matches[1].val
             end
         end
         if not mult and type(size_val) == "number" then
@@ -166,7 +179,16 @@ function M.scale_points(base_points, multiplier, carry, rounding, min_points)
 end
 
 --- Evaluate whether scaling should be enabled given authority, session settings, and config.
---- session_info: { has_session=bool, is_private=bool|nil, session_tag=string|nil, supports_mods=bool|nil }
+--- Fail-closed whenever online/multiplayer session settings cannot be verified.
+--- session_info: {
+---   state = "active" | "no_session" | "no_subsystem" | "read_error",
+---   has_session = bool,
+---   settings_complete = bool|nil,
+---   player_count = integer|nil,
+---   is_private = bool|nil,
+---   session_tag = string|nil,
+---   supports_mods = bool|nil,
+--- }
 function M.evaluate_session_policy(session_info, has_authority, cfg)
     cfg = cfg or {}
     if not cfg.enabled then
@@ -175,24 +197,48 @@ function M.evaluate_session_policy(session_info, has_authority, cfg)
     if not has_authority then
         return false, "not_authority"
     end
-    session_info = session_info or {}
+    if type(session_info) ~= "table" then
+        return false, "session_inspect_failed"
+    end
+
+    if session_info.state == "no_subsystem" or session_info.state == "read_error" or session_info.settings_complete == false then
+        return false, "session_inspect_failed"
+    end
+
     if not session_info.has_session then
+        if type(session_info.player_count) ~= "number" then
+            return false, "player_count_unknown"
+        end
+        if session_info.player_count > 1 then
+            return false, "unverified_multiplayer_session"
+        end
         if cfg.allow_offline_solo == false then
             return false, "offline_solo_disallowed"
         end
         return true, "offline_local_authority"
     end
+
+    if cfg.require_private_lobby ~= false then
+        if session_info.is_private == false then
+            return false, "public_lobby_blocked"
+        end
+        if session_info.is_private ~= true then
+            return false, "privacy_unknown_blocked"
+        end
+    end
+
     if cfg.respect_no_mods_tag ~= false then
         if session_info.supports_mods == false then
             return false, "lobby_no_mods"
         end
-        if type(session_info.session_tag) == "string" and session_info.session_tag:find("SearchTag_37", 1, true) then
+        if type(session_info.session_tag) ~= "string" then
+            return false, "session_tag_unknown_blocked"
+        end
+        if session_info.session_tag:find("SearchTag_37", 1, true) then
             return false, "search_tag_37_no_mods"
         end
     end
-    if cfg.require_private_lobby ~= false and session_info.is_private == false then
-        return false, "public_lobby_blocked"
-    end
+
     return true, "private_lobby_allowed"
 end
 
