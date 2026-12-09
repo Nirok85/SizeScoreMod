@@ -1,17 +1,17 @@
 # Graph Report - SizeScoreMod  (2026-12-09)
 
 ## Corpus Check
-- 14 files · ~33,891 words
+- 14 files · ~34,234 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 6 file(s) not represented in the graph (top: (none) 3, .dll 1, .sha256 1)
 
 ## Summary
-- 392 nodes · 670 edges · 30 communities (23 shown, 7 thin omitted)
+- 393 nodes · 673 edges · 29 communities (22 shown, 7 thin omitted)
 - Extraction: 92% EXTRACTED · 8% INFERRED · 0% AMBIGUOUS · INFERRED: 51 edges (avg confidence: 0.9)
 - Token cost: 32,430 input · 12,903 output
 
 ## Graph Freshness
-- Built from commit: `29fbc355`
+- Built from commit: `fd3c199f`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -34,7 +34,6 @@
 - RuntimeConfig
 - test_main_integration.lua
 - wmain
-- SizeScoreMod — Mod Log
 - wmain
 - FOutParmRec
 - FOutParmRec
@@ -43,12 +42,12 @@
 
 ## God Nodes (most connected - your core abstractions)
 1. `is_valid()` - 21 edges
-2. `sync_state()` - 20 edges
-3. `DllApi` - 20 edges
+2. `DllApi` - 20 edges
+3. `sync_state()` - 20 edges
 4. `FrameExtractStatus` - 14 edges
 5. `CmdSyncMultipliers()` - 14 edges
-6. `log()` - 13 edges
-7. `StressCtx` - 13 edges
+6. `StressCtx` - 13 edges
+7. `log()` - 13 edges
 8. `CmdConfigure()` - 12 edges
 9. `Native Pre-Hook SizeScoreHook.cpp / SizeScoreHook.dll` - 12 edges
 10. `RuntimeConfig` - 11 edges
@@ -56,10 +55,10 @@
 ## Surprising Connections (you probably didn't know these)
 - `Verification Summary` --references--> `FFrame`  [INFERRED]
   MODLOG.md → native/SizeScoreHook.cpp
-- `Architecture & Security Hardening` --references--> `read_session_info()`  [INFERRED]
-  MODLOG.md → Mod/SizeScoreMod/Scripts/main.lua
 - `Сборка DLL и автотесты` --references--> `FFrame`  [INFERRED]
   README.md → native/SizeScoreHook.cpp
+- `Architecture & Security Hardening` --references--> `read_session_info()`  [INFERRED]
+  MODLOG.md → Mod/SizeScoreMod/Scripts/main.lua
 - `2026-12-09 — Full Audit & Fixes` --references--> `UObject`  [INFERRED]
   MODLOG.md → native/SizeScoreHook.cpp
 - `2026-12-09 — Full Audit & Fixes` --references--> `FFrame`  [INFERRED]
@@ -73,11 +72,11 @@
 - **Fail-Closed Session Policy Set** — readme_fail_closed_policy, readme_allow_lan_without_session, readme_searchtag_37_no_mods_gate, readme_allow_degraded_fallback [INFERRED 0.85]
 - **Native Pre-Hook ABI/Memory Safety Stack** — readme_native_pre_hook, readme_register_process_local_script_pre_callback, readme_addtoviewdatas_hook, readme_virtualquery_abi_validation [INFERRED 0.85]
 
-## Communities (30 total, 7 thin omitted)
+## Communities (29 total, 7 thin omitted)
 
 ### Community 0 - "SizeScoreHook.cpp"
-Cohesion: 0.07
-Nodes (51): 2026-12-09 — Full Audit & Fixes, apply_scale_safe(), call_reg_pls_seh(), check_game_thread_seh(), clamp_mult(), CmdConfigure(), CmdDisable(), CmdEnsureHook() (+43 more)
+Cohesion: 0.06
+Nodes (56): 2026-12-09 — Full Audit & Fixes, Architecture & Security Hardening, Environment & Game Facts (Verified), SizeScoreMod — Mod Log, Verification Summary, apply_scale_safe(), call_reg_pls_seh(), check_game_thread_seh() (+48 more)
 
 ### Community 1 - "Session Policy and Installer"
 Cohesion: 0.05
@@ -147,10 +146,6 @@ Nodes (4): make_array(), make_obj(), read_file(), setup_mock_env()
 Cohesion: 0.43
 Nodes (7): fnv1a_text_lines(), load_dll(), read_file_str(), unload_dll(), wmain(), write_checked_ipc(), write_file_utf8()
 
-### Community 20 - "SizeScoreMod — Mod Log"
-Cohesion: 0.40
-Nodes (4): Architecture & Security Hardening, Environment & Game Facts (Verified), SizeScoreMod — Mod Log, Verification Summary
-
 ### Community 21 - "wmain"
 Cohesion: 0.60
 Nodes (4): fnv1a_text_lines(), read_file_str(), wmain(), write_checked_ipc()
@@ -182,10 +177,10 @@ _Questions this graph is uniquely positioned to answer:_
 - **What connects `Data`, `Num`, `Max` to the rest of the system?**
   _90 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `SizeScoreHook.cpp` be split into smaller, more focused modules?**
-  _Cohesion score 0.06927551560021153 - nodes in this community are weakly interconnected._
+  _Cohesion score 0.061457418788410885 - nodes in this community are weakly interconnected._
 - **Why does `Finding 15: CmdDisable Export (disabled_by_lua)` connect `run_tests.py` to `SizeScoreHook.cpp`, `Lua Runtime Main Loop`?**
   _High betweenness centrality (0.200) - this node is a cross-community bridge._
 - **Should `Session Policy and Installer` be split into smaller, more focused modules?**
   _Cohesion score 0.05142857142857143 - nodes in this community are weakly interconnected._
 - **Why does `DllApi` connect `DllApi` to `StressCtx`, `stress_config_thread`, `wmain`, `test_native_hook.cpp`?**
-  _High betweenness centrality (0.064) - this node is a cross-community bridge._
+  _High betweenness centrality (0.063) - this node is a cross-community bridge._
