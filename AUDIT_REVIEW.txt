@@ -1,3 +1,9 @@
+[HISTORICAL SNAPSHOT — SUPERSEDED BY FULL_AUDIT.txt AND MODLOG.md]
+Note: This file preserves an intermediate 2026-12-09 review snapshot from before
+later commits restored VS "18", rebuilt SizeScoreHook.dll, added GameState
+tracking to the session cache, and addressed the FULL_AUDIT.txt findings.
+Refer to FULL_AUDIT.txt and MODLOG.md for the current repository state.
+
 ================================================================================
          ПРОВЕРКА КАЧЕСТВА ИСПРАВЛЕНИЙ AUDIT.txt — НАЙДЕННЫЕ ПРОБЛЕМЫ
 ================================================================================

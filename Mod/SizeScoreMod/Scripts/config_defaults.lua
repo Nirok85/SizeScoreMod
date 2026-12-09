@@ -58,7 +58,10 @@ return {
     hud_offset_x = 24,
     hud_offset_y = 22,
 
-    -- Toggle hotkey (set to false to disable). Uses a UE4SS Key enum name.
+    -- Toggle hotkey (set to false to disable; do not use nil because Lua drops nil
+    -- keys from tables). Uses a UE4SS Key enum name. On `sizescore reload`, old
+    -- bindings become inert and new keys are bound, while full OS-level unregister
+    -- requires restarting the game.
     hotkey_toggle = "F7",
 
     -- Verbose diagnostic logging in UE4SS.log

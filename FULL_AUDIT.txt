@@ -1,0 +1,793 @@
+================================================================================
+SizeScoreMod — FULL PROJECT AUDIT
+================================================================================
+
+Audit date       : 2026-12-09
+Project          : D:\antigravity\mecca\SizeScoreMod
+Project type     : MECCHA CHAMELEON UE 5.6 / UE4SS v4.0.0 mod
+Audit mode       : Static source review + repository/history review + available tests
+
+This report consolidates the current issues found in the repository. It separates
+confirmed defects from residual risks, test gaps, and documentation problems.
+The older AUDIT.txt and AUDIT_REVIEW.txt were treated as evidence, not as the
+source of truth; several of their claims are now historical or stale.
+
+================================================================================
+EXECUTIVE SUMMARY
+================================================================================
+
+Confirmed runtime release-blockers:       0 proven by the available test run
+Conditional release-process blocker:       1 (stale DLL can be installed if source changes)
+High-severity issues requiring attention:  8
+Medium-severity issues / risks:            11
+Low-severity issues / maintenance gaps:    5
+
+The available automated suite currently passes:
+
+  SizeMath checks=78 failures=0
+  Lua syntax checks: config.lua, config_defaults.lua, main.lua, size_math.lua
+  CONFIG OK
+  Native C++ checks: 8 scenarios passed
+  DLL source SHA-256 check: passed
+  PowerShell installer syntax check: passed
+  git diff --check: passed
+
+The test suite does not prove live compatibility with the game or with the real
+UE4SS DLL registration path. No live game test was performed during this audit.
+
+The most important problems are:
+
+  1. The installer can deploy a stale native DLL whenever a DLL already exists;
+     freshness is not mandatory at install time.
+  2. Native point scaling can convert an out-of-range double to int32_t, which is
+     undefined behavior for large/corrupt point values.
+  3. The installer deletes the working installation before the replacement has
+     been staged and validated; a copy failure can leave a broken installation.
+  4. Prefix-based UE4SS export fallback does not prove ABI compatibility before
+     calling the function and can defeat the documented fail-closed behavior.
+  5. Native configuration/IPC error paths can report success or preserve stale
+     state, and several runtime operations are not fully checked.
+  6. Positional OutParm fallback can bind the wrong arrays when property identity
+     is unavailable; production Lua currently sends ps_prop=0 and pts_prop=0.
+  7. The current test suite does not exercise installer rollback, main.lua with
+     UE4SS APIs, or registration against a real UE4SS DLL.
+  8. AUDIT_REVIEW.txt and parts of MODLOG.md contain stale claims that conflict
+     with the current source and passing test results.
+
+================================================================================
+SEVERITY DEFINITIONS
+================================================================================
+
+CRITICAL  : Likely data loss, game-process crash, security compromise, or total
+            inability to install/run in a normal supported configuration.
+HIGH      : Significant crash/corruption/installation risk or a security/release
+            problem that should be fixed before broad distribution.
+MEDIUM    : Real correctness, recovery, policy, or operational risk with limited
+            scope or a plausible triggering condition.
+LOW       : Minor behavior defect, maintainability issue, documentation problem,
+            or an untested edge case.
+
+================================================================================
+HIGH-SEVERITY FINDINGS
+================================================================================
+
+[HIGH-1] Native scaling has undefined behavior on large or malformed point values
+
+Status       : Confirmed by source inspection; not covered by tests.
+Confidence   : High
+Location     : native/SizeScoreHook.cpp:182-187, 189-232, 406-421
+
+Evidence:
+
+  apply_scale() allows a multiplier up to 100.0:
+
+    if (m > 100.0) m = 100.0;
+
+  It reads a signed int32 point value, performs floating-point multiplication,
+  then converts the result back to int32_t without checking the range:
+
+    int32_t base_pts = pts_data[i];
+    int32_t scaled_pts = apply_scale(base_pts, mult, &ent->carry);
+    ...
+    int32_t scaled = (int32_t)scaled_d;
+
+A point value near INT32_MAX multiplied by a multiplier greater than 1 produces a
+value outside the int32_t range. Converting a floating-point value outside the
+representable range of the integer destination is undefined behavior in C++.
+The same condition can be reached if an ABI/layout mismatch causes the points
+array to be interpreted as plausible but very large integers.
+
+Impact:
+
+  - Incorrect or compiler-dependent score values.
+  - Possible native exception or game-process crash.
+  - The current memory/array checks do not protect the arithmetic itself.
+
+Recommended fix:
+
+  - Define an explicit supported maximum for base points.
+  - Reject invalid/oversized base points before arithmetic.
+  - Check scaled_d against INT32_MIN/INT32_MAX before conversion.
+  - Clamp or fail closed according to the intended game behavior.
+  - Add native tests for INT32_MAX, large multipliers, and malformed point data.
+
+
+[HIGH-2] Installer update is destructive and not transaction-safe
+
+Status       : Confirmed by source inspection; not covered by tests.
+Confidence   : High
+Location     : Install-SizeScoreMod.ps1:55-72
+
+Evidence:
+
+  The installer removes the existing target tree before copying the new tree:
+
+    if (Test-Path $targetModDir) {
+        Remove-Item -Path $targetModDir -Recurse -Force
+    }
+
+It then creates directories and copies files. The finally block only attempts to
+restore the user's config.lua. It does not restore the old DLL, scripts, enabled
+marker, runtime tree, or the complete previous installation.
+
+A permission failure, antivirus lock, disk-full condition, interrupted copy, or
+missing/unreadable source file can therefore leave the game with a partial or
+empty mod installation. The README says the installer preserves user settings,
+but the complete update is not atomic and the working mod is not preserved.
+
+Impact:
+
+  - A failed update can remove a previously working installation.
+  - The game may load a partially copied mod or no mod at all.
+  - Recovery requires manually reinstalling or restoring files.
+
+Recommended fix:
+
+  - Validate all required source files before touching the target.
+  - Copy to a temporary sibling directory.
+  - Validate the staged tree and, if appropriate, its DLL hash.
+  - Rename the current installation to a backup and atomically move the staged
+    tree into place.
+  - Remove the backup only after the swap succeeds.
+  - Restore the old tree on any failure, not only config.lua.
+  - Add success/failure upgrade tests using temporary directories.
+
+
+[HIGH-3] Prefix-based UE4SS export fallback can call an ABI-incompatible function
+
+Status       : Confirmed risk by source inspection; real incompatible UE4SS build
+               was not available for reproduction.
+Confidence   : Medium
+Location     : native/SizeScoreHook.cpp:463-483, 512-540
+
+Evidence:
+
+  If the exact mangled export is absent, find_export_by_prefix() selects the first
+  exported name beginning with:
+
+    RegisterProcessLocalScriptFunctionPreCallback@
+
+  The returned address is then cast to FnRegPLS and called:
+
+    reg_pls(std::function<void(RC::Unreal::UObject*,
+                               RC::Unreal::FFrame&, void*)>(OnPreProcessLocalScript));
+
+The prefix does not prove the full function signature, calling convention, ABI,
+or overload identity. The registration call itself is outside the frame-parser
+SEH block. A changed UE4SS export with the same prefix could therefore crash the
+process before the normal runtime ABI checks can disable the mod.
+
+This is stronger than the documented claim that an unsupported version will
+simply disable scaling safely.
+
+Recommended fix:
+
+  - Treat prefix matching as a diagnostic fallback, not ABI validation.
+  - Validate the UE4SS version against an explicit supported allowlist, or use a
+    stable versioned API/adapter.
+  - Require stronger export/signature identification before calling.
+  - Document that the fallback cannot guarantee ABI safety.
+  - Investigate an appropriate Windows exception boundary around registration;
+    do not rely on the callback parser's later SEH block to protect this call.
+
+================================================================================
+ADDITIONAL HIGH-SEVERITY FINDINGS
+================================================================================
+
+[HIGH-4] Normal installation can deploy a stale native binary
+
+Status       : Confirmed release-process defect.
+Confidence   : High
+Location     : Install-SizeScoreMod.ps1:29-38, 65-67;
+               tests/run_tests.py:130-152;
+               Mod/SizeScoreMod/bin/SizeScoreHook.dll
+
+The installer rebuilds only when -BuildNative is supplied or when the DLL is
+missing. Any existing DLL is copied directly. Freshness checking is performed
+only by the test harness and is warning-only unless SIZESCORE_STRICT_DLL_STAMP=1
+is explicitly set. The checked-in artifact is a separately versioned native
+binary, so source edits and DLL edits can diverge.
+
+Impact:
+
+  - A normal installation can execute native code that does not match the source
+    being reviewed.
+  - An old ABI-unsafe or feature-incomplete DLL can be deployed silently.
+  - The default test command can report success while only warning about stale
+    native output.
+
+Recommended fix:
+
+  - Make source/DLL freshness verification mandatory before install and release.
+  - Rebuild automatically when source hash and embedded DLL hash differ, or fail
+    with a clear instruction to use -BuildNative.
+  - Publish a signed release hash/manifest for distributable DLLs.
+
+
+[HIGH-5] Native configuration fields are read concurrently without synchronized
+            publication
+
+Status       : Confirmed code-level race; live manifestation depends on callback
+               concurrency.
+Confidence   : High
+Location     : native/SizeScoreHook.cpp:381-410, 543-587
+
+CmdConfigure writes g_hunter_fn, g_ps_prop, g_pts_prop, g_round_mode, and
+ g_min_points while holding g_lock. process_frame_core reads those fields before
+acquiring g_lock. A config reload concurrent with a score callback can expose a
+partially updated configuration or data race on non-atomic fields.
+
+Impact:
+
+  - A callback can combine values from different config generations.
+  - C++ data-race behavior is undefined if the operations are concurrent.
+  - An invalid target/config combination can cause incorrect scaling or an ABI
+    rejection.
+
+Recommended fix:
+
+  - Snapshot all configuration under g_lock before frame processing, or publish
+    an immutable generation atomically.
+  - Use appropriate atomic types for independent scalar fields.
+  - Add a concurrent reload/callback test or explicitly prove game-thread-only
+    serialization.
+
+
+[HIGH-6] Positional OutParm fallback can bind the wrong arrays
+
+Status       : Confirmed logic weakness; live impact depends on the exact UE5.6
+               function frame layout.
+Confidence   : High
+Location     : native/SizeScoreHook.cpp:297-333;
+               Mod/SizeScoreMod/Scripts/main.lua:565-570
+
+When property addresses are unavailable, the native code selects the first two
+resolvable OutParm records by position. The Lua configuration deliberately writes
+ps_prop=0 and pts_prop=0, so the production path uses this fallback. The current
+pointer/alignment checks can reject some swapped layouts, but they do not prove
+that the selected arrays are the intended PlayerStates and Points parameters.
+Additional OutParms, reordered parameters, or a coincidentally readable array can
+therefore lead to wrong-array mutation.
+
+Recommended fix:
+
+  - Resolve parameters by real FProperty identity or verified parameter metadata.
+  - Add a production ABI fixture containing extra/reordered OutParms.
+  - Fail closed when identity cannot be established rather than assuming position.
+
+
+[HIGH-7] Native command/IPC failures are treated as successful synchronization
+
+Status       : Confirmed by source inspection.
+Confidence   : High
+Location     : native/SizeScoreHook.cpp:543-587, 590-680;
+               Mod/SizeScoreMod/Scripts/main.lua:565-603
+
+Native commands return 0 even when config/multiplier files cannot be opened or
+rows are malformed. Lua calls the command via pcall and then updates
+LastConfigSig/LastMultSig after the file write, without verifying that native
+parsing and application succeeded. A stale native state can therefore persist
+while Lua suppresses retries.
+
+Related issue: CmdWriteStats returns 0 even when _wfopen_s fails, and Lua can read
+an old stats.txt as if it were freshly written.
+
+Impact:
+
+  - Configuration changes can silently fail.
+  - Old multipliers or enabled state can remain active.
+  - Diagnostics can describe stale state as current.
+
+Recommended fix:
+
+  - Return explicit nonzero errors for open/parse/apply failures.
+  - Add generation IDs/nonces to IPC files and stats.
+  - Update Lua signatures only after a verified native acknowledgment.
+  - Treat failed stats writes and stale stats files as initialization failures.
+
+
+[HIGH-8] Size parsing and configuration validation can produce unintended
+            multipliers or disable runtime processing
+
+Status       : Confirmed by source inspection; impact depends on game text/config.
+Confidence   : High
+Location     : Mod/SizeScoreMod/Scripts/size_math.lua:36-69, 96-147;
+               Mod/SizeScoreMod/Scripts/main.lua:20-30
+
+The ShowText parser accepts a decimal number even when no x/size marker is
+present. The point-form class parser is also intentionally broad. Unrelated
+numeric UI/class text can therefore be interpreted as body size. In addition,
+user configuration values are merged with minimal type validation. A non-table
+size_overrides value can reach pairs(), and invalid modes, bounds, or override
+values are not consistently rejected or normalized.
+
+Impact:
+
+  - An unrelated number can alter a player's multiplier.
+  - A malformed config can throw a Lua error during a refresh path.
+  - Invalid bounds can cause surprising clamp behavior.
+
+Recommended fix:
+
+  - Require an explicit size marker for ShowText parsing and anchor all patterns.
+  - Validate the merged config schema and types.
+  - Reject invalid min/max relationships and log safe fallback decisions.
+  - Add parser false-positive and malformed-config tests.
+
+
+================================================================================
+MEDIUM-SEVERITY FINDINGS
+================================================================================
+
+[MEDIUM-1] Session policy cache can apply stale privacy/mod-policy decisions
+
+Status       : Confirmed behavior by source inspection.
+Confidence   : High
+Location     : Mod/SizeScoreMod/Scripts/main.lua:369-390
+
+The session cache refreshes on forced refresh, an eight-tick interval (about two
+seconds), player-count changes, and GameState address changes. It does not
+refresh immediately when OnlineSession metadata changes while the same GameState
+and player count remain in place. That includes IsPrivate, SessionTag, and the
+mod-allowance state.
+
+Impact:
+
+  - Scaling can remain enabled briefly after a lobby becomes public or receives
+    a no-mods tag.
+  - Scaling can remain disabled briefly after a lobby becomes valid.
+  - The policy is eventually consistent rather than immediately authoritative.
+
+Recommended fix:
+
+  - Invalidate the cache from lobby/session lifecycle events if available.
+  - Use a shorter TTL during lobby transitions.
+  - At minimum document the eventual-consistency interval and test policy changes.
+
+
+[MEDIUM-2] Native frame validation has a check/use race unless game-thread-only
+            callback delivery is guaranteed
+
+Status       : Confirmed structural risk; actual callback thread contract was not
+               independently verified in this audit.
+Confidence   : Medium
+Location     : native/SizeScoreHook.cpp:268-379, 381-435
+
+The code uses VirtualQuery to validate the frame and array memory, then later
+reads array metadata and writes the points array. Memory can theoretically be
+freed, resized, or replaced after validation. The code assumes that UE4SS invokes
+the callback serially on the game thread, but that assumption is not asserted in
+code and is not covered by a concurrency test.
+
+Impact:
+
+  - Potential use-after-free, stale array length, or write to invalid memory if
+    callback scheduling changes or callbacks run concurrently.
+
+Recommended fix:
+
+  - Verify and document the UE4SS callback thread/serialization contract.
+  - Add a runtime thread assertion if one is available.
+  - Marshal work to the game thread if the contract is not guaranteed.
+  - Avoid relying on VirtualQuery as a synchronization mechanism.
+
+
+[MEDIUM-3] Installer does not verify DLL freshness or authenticity before install
+
+Status       : Confirmed by source inspection.
+Confidence   : High
+Location     : Install-SizeScoreMod.ps1:29-38, 65-67;
+               tests/run_tests.py:130-152
+
+The installer copies the checked-in DLL unless -BuildNative is supplied. The
+source-hash check exists only in the test harness, is warning-only by default,
+and is controlled by SIZESCORE_STRICT_DLL_STAMP=1. The installer has no matching
+mandatory check and no signature or trusted release-manifest verification.
+
+Because this is native code loaded into the game process, a stale or modified DLL
+can execute with the game's process privileges while appearing to correspond to
+the reviewed C++ source.
+
+Recommended fix:
+
+  - For source distributions, require a successful local rebuild or fail on a
+    source/DLL hash mismatch.
+  - For release distributions, publish a signed DLL or a mandatory verified hash
+    manifest.
+  - Make freshness/authenticity failure visible as an install failure.
+  - Keep the optional warning mode only for explicit developer workflows.
+
+
+[MEDIUM-4] Automated tests omit installer, main.lua integration, and real UE4SS
+            registration coverage
+
+Status       : Confirmed test gap.
+Confidence   : High
+Location     : tests/run_tests.py:27-154; tests/test_native_hook.cpp:45-263
+
+The suite covers pure Lua math, Lua syntax/config, and synthetic native exports.
+It does not execute or integration-test:
+
+  - Install-SizeScoreMod.ps1 success, failure, rollback, or uninstall behavior.
+  - main.lua with mocked UE4SS APIs.
+  - Session cache transitions and metadata changes.
+  - HUD creation/destruction and world changes.
+  - Hotkey registration/reload behavior.
+  - CmdEnsureHook against a real UE4SS DLL and its actual exported function.
+
+The native test calls SizeScoreTestEvaluateFrame and SizeScoreTestInvokeCallback
+directly. It does not verify registration through the real UE4SS API.
+
+Impact:
+
+  - Important operational paths can regress while the test suite remains green.
+  - The suite does not prove the claimed game/loader integration.
+
+Recommended fix:
+
+  - Add PowerShell installer tests in temporary fake game directories.
+  - Add Lua integration tests with minimal UE4SS API mocks.
+  - Add lifecycle/session-cache/hotkey tests.
+  - Add a pinned UE4SS fixture or a documented live smoke test for registration.
+
+
+[MEDIUM-5] Lifecycle registration failures are not reliably retried
+
+Status       : Confirmed by source inspection.
+Confidence   : High
+Location     : Mod/SizeScoreMod/Scripts/main.lua:887-919
+
+Lifecycle hooks are marked installed based on pcall success, without checking
+whether RegisterHook or NotifyOnNewObject actually reports successful
+registration. NotifySurvivor is set true before the registration call has been
+proven successful. A transient loader/object availability error can therefore
+suppress later retry attempts.
+
+Recommended fix:
+
+  - Check API return values where available.
+  - Set state flags only after confirmed registration.
+  - Retry failed registrations with bounded backoff and log the failure.
+
+
+[MEDIUM-6] Native hook cannot cleanly recover after CmdDisable in the same process
+
+Status       : Confirmed behavior by source inspection; may be intentional fail-safe
+               behavior but is not documented as such.
+Confidence   : High
+Location     : native/SizeScoreHook.cpp:512-520, 701-709;
+               Mod/SizeScoreMod/Scripts/main.lua:222-240, 790-795, 963-968
+
+CmdEnsureHook uses g_registered as a one-time registration guard. CmdDisable sets
+only g_enabled=0 and abi_status=disabled_by_lua; it does not reset g_registered.
+After a registration/ABI failure, a later config reload calls init_native_hook(),
+but CmdEnsureHook immediately returns because g_registered is still 1. The hook
+cannot be re-armed without restarting the game/DLL process.
+
+Impact:
+
+  - A transient startup or validation problem requires a full game restart.
+  - The documented sizescore reload command does not restore the native hook.
+
+Recommended fix:
+
+  - Explicitly document that native recovery requires restart, or implement a
+    safe unregister/re-register lifecycle.
+  - Do not reset g_registered unless UE4SS provides a real unregister operation.
+  - Add a test proving the intended behavior and make status output explicit.
+
+
+[MEDIUM-7] Failed native stats write can cause stale stats to be trusted
+
+Status       : Confirmed risk by source inspection.
+Confidence   : Medium
+Location     : Mod/SizeScoreMod/Scripts/main.lua:222-240;
+               native/SizeScoreHook.cpp:711-719
+
+init_native_hook() calls CmdWriteStats inside pcall but does not check its return
+value. CmdWriteStats returns 0 even when _wfopen_s fails. If an old stats.txt is
+present and the current write fails, read_native_stats_status() can read the old
+file and report hook_registered=1 / abi_ok=1. Lua may then mark the current native
+state as loaded even though the status file was not refreshed.
+
+Recommended fix:
+
+  - Make CmdWriteStats return a nonzero failure code when file creation fails.
+  - Delete/rename the old stats file or write a generation/nonce before reading.
+  - Verify that stats.txt's generation/timestamp changed after the write.
+  - Treat a failed write as native initialization failure.
+
+[MEDIUM-8] Runtime file errors are not consistently handled
+
+Status       : Confirmed by source inspection.
+Confidence   : High
+Location     : Mod/SizeScoreMod/Scripts/main.lua:149-160, 247-261
+
+Stats reads do not distinguish missing, stale, truncated, or partially written
+files. write_text_file checks only io.open; write, flush, and close failures are
+not checked. Sharing violations, disk-full conditions, or a truncated IPC file
+can leave old state in place or abort a refresh callback without a clear recovery
+path.
+
+Recommended fix:
+
+  - Check write/flush/close results.
+  - Write to a temporary file and atomically replace the target.
+  - Include generation and checksum fields in IPC files.
+  - Treat malformed/incomplete files as failures and retry.
+
+
+[MEDIUM-9] Stale PlayerState entries are not reconciled
+
+Status       : Confirmed state-management gap; score impact depends on object
+               lifetime and address reuse.
+Confidence   : High
+Location     : Mod/SizeScoreMod/Scripts/main.lua:501-555, 579-604
+
+refresh_survivors adds or updates entries in LastSizeByPS but does not remove
+entries for players that have left or whose PlayerState is no longer in the
+current GameState.PlayerArray. The native payload can consequently retain stale
+labels/multipliers. If an address is later reused, the old entry can be applied to
+the new player until refreshed.
+
+Recommended fix:
+
+  - Build a fresh per-refresh map from currently present PlayerStates and replace
+    the old map, retaining only explicitly needed carry state.
+  - Add player join/leave/address-reuse tests.
+
+
+[MEDIUM-10] Refresh loop performs repeated enumeration, reflection, serialization,
+            and disk I/O on the game thread
+
+Status       : Confirmed performance concern.
+Confidence   : High
+Location     : Mod/SizeScoreMod/Scripts/main.lua:501-555, 755-835, 1003-1009;
+               native/SizeScoreHook.cpp:711-755
+
+Although session inspection is throttled, the 250 ms loop still enumerates
+survivors, inspects classes/default objects and geometry, serializes multipliers,
+and writes native stats every tick when the hook is loaded. Larger sessions,
+slow object lookup, or slow storage can stall the game thread.
+
+Recommended fix:
+
+  - Refresh player geometry only on lifecycle/player changes or a slower cadence.
+  - Write stats only on change or on explicit status requests.
+  - Keep heavy reflection work off the hot loop where the loader permits.
+  - Add timing instrumentation and a representative performance test.
+
+
+[MEDIUM-11] Default test mode can pass while the native artifact is stale
+
+Status       : Confirmed release-gate weakness.
+Confidence   : High
+Location     : tests/run_tests.py:130-152
+
+The source-hash mismatch is warning-only unless SIZESCORE_STRICT_DLL_STAMP=1 is
+set. The documented default command therefore does not guarantee that the DLL
+under test was built from the current native source.
+
+Recommended fix:
+
+  - Make strict freshness the default in CI and release validation.
+  - Keep warning-only behavior only for explicit developer diagnostics.
+
+================================================================================
+LOW-SEVERITY FINDINGS
+================================================================================
+
+[LOW-1] Hotkey configuration does not fully reload at runtime
+
+Status       : Confirmed behavior by source inspection.
+Confidence   : High
+Location     : Mod/SizeScoreMod/Scripts/main.lua:928-942, 961-969
+
+register_controls() binds a hotkey once and records State.HotkeyBound=true. The
+sizescore reload command calls load_config(), but it never unregisters the old
+key or binds a newly configured key. Therefore:
+
+  - Changing F7 to F8 requires a restart; F7 remains bound.
+  - Changing the key to false leaves the old callback registered, although the
+    callback becomes inert because it checks Config.hotkey_toggle ~= false.
+
+The README says reload rereads config.lua without a restart, and hotkey_toggle is
+presented as a configurable setting, so the behavior is surprising.
+
+Recommended fix:
+
+  - Provide unbind support and rebind on reload, or document that hotkey changes
+    require restart.
+  - Reset State.HotkeyBound only when the loader can safely unregister the old key.
+
+
+[LOW-2] Documentation describes __TIMESTAMP__ as a compile date
+
+Status       : Confirmed documentation error.
+Confidence   : High
+Location     : README.md:253-257; AUDIT.txt:117-124
+
+MSVC __TIMESTAMP__ represents the source file's last modification timestamp as
+seen during compilation, not the actual compiler/link time. The source comment in
+native/SizeScoreHook.cpp is more accurate, but README.md calls it a compilation
+or build date. The SHA-256 field is the reliable content identity; the timestamp
+should be labeled source-mtime-at-build.
+
+Recommended fix:
+
+  - Correct the terminology in README.md and AUDIT.txt.
+  - Explain that a fresh checkout can change source mtimes and that the hash is
+    the authoritative freshness check.
+
+
+[LOW-3] Historical audit/review documents contradict the current repository
+
+Status       : Confirmed documentation inconsistency.
+Confidence   : High
+Locations    : AUDIT.txt:10-21, 208-217, 280-298;
+               AUDIT_REVIEW.txt:9-101; MODLOG.md:18-29
+
+Examples:
+
+  - AUDIT_REVIEW.txt says the VS 18 path was removed and breaks discovery, while
+    current native/build.bat and tests/run_tests.py include both "18" and "2026"
+    and the current full test run passes.
+  - AUDIT_REVIEW.txt says the checked-in DLL lacks CmdDisable, the real callback
+    export, and build metadata. The current DLL contains those strings and the
+    test suite reports the source SHA-256 as OK.
+  - AUDIT_REVIEW.txt says the cache does not track GameState identity, but current
+    main.lua compares cache.gs_addr with addr_hex(gs).
+  - MODLOG.md still reports 66 Lua checks and 7 native scenarios, while the
+    current test suite reports 78 checks and 8 scenarios.
+  - AUDIT.txt says all 17 findings are fixed even though the later review lists
+    unresolved operational/documentation issues and the current audit finds new
+    residual risks.
+
+Impact:
+
+  - Reviewers cannot reliably tell which findings apply to the checked-in tree.
+  - Release verification history is misleading.
+
+Recommended fix:
+
+  - Mark AUDIT_REVIEW.txt as historical or replace it with a current review.
+  - Update MODLOG.md with a dated command, result, source hash, and DLL state.
+  - Keep one authoritative current audit and link historical reports explicitly.
+
+
+[LOW-4] Hard-coded default installation path reduces portability
+
+Status       : Confirmed usability issue.
+Confidence   : High
+Location     : Install-SizeScoreMod.ps1:1; README.md:48-52
+
+The installer defaults to D:\SteamLibrary\steamapps\common\MECCHA CHAMELEON.
+Users must supply -GameDir when the game is installed elsewhere. This is
+explained in the README, so it is not a correctness defect, but it makes a
+zero-argument install fail on ordinary Steam installations.
+
+Recommended fix:
+
+  - Auto-detect the Steam library/game path where practical, or require and
+    validate -GameDir with a clearer first-run prompt.
+
+
+[LOW-5] Config validation is incomplete and can accept unsafe/invalid values
+
+Status       : Confirmed test gap; some invalid values are clamped or tolerated.
+Confidence   : Medium
+Location     : Mod/SizeScoreMod/Scripts/main.lua:33-64;
+               Mod/SizeScoreMod/Scripts/size_math.lua:96-147;
+               tests/run_tests.py:33-43
+
+The test harness validates only a small subset of shipped defaults. It does not
+validate multiplier_mode, rounding, min/max ordering, HUD offset types, or the
+shape/types of size_overrides. Runtime code often falls back or clamps, but a
+bad configuration can silently produce unexpected behavior. For example, a
+min_multiplier greater than max_multiplier results in clamp behavior that is not
+explicitly rejected.
+
+Recommended fix:
+
+  - Validate and normalize configuration after merge.
+  - Log each rejected key/value and use a documented safe fallback.
+  - Add tests for invalid modes, bounds, types, and min/max relationships.
+
+================================================================================
+HISTORICAL / ALREADY-RESOLVED ITEMS
+================================================================================
+
+The following issues were found in earlier project history or in the older audit
+and are not current defects in the checked-in source, based on this audit:
+
+  - The std::function callback type-punning issue was replaced by the typed
+    RC::Unreal::UObject / RC::Unreal::FFrame signature.
+  - The real FFrame& callback path now has a dedicated native test scenario.
+  - FFrame offsets are named constants with runtime validation, although they
+    remain version-coupled by design.
+  - Runtime directory creation was added before native file I/O.
+  - supports_mods is now derived from SessionTag.
+  - LAN-without-session is explicitly opt-in and fail-closed by default.
+  - Session inspection is throttled and the current cache does track GameState
+    address changes.
+  - Config defaults and user overrides are separated, and the installer preserves
+    config.lua on normal updates.
+  - CmdDisable exists and the checked-in DLL includes it.
+  - The source hash in the checked-in DLL matches the current native source under
+    the current test harness.
+  - The current VS path search retains both the real catalog directory "18" and
+    the documented "2026" alias.
+
+These resolved items should not be reported as current bugs, but their historical
+review text should be labeled accordingly.
+
+================================================================================
+VERIFICATION PERFORMED
+================================================================================
+
+Commands/results:
+
+  python tests/run_tests.py
+    PASS: 78 Lua checks, all Lua syntax checks, config validation, 8 native
+    scenarios, and DLL source SHA-256 check.
+
+  $env:SIZESCORE_STRICT_DLL_STAMP='1'; python tests/run_tests.py
+    PASS: same suite and strict source-hash check.
+
+  PowerShell parser check for Install-SizeScoreMod.ps1
+    PASS: PowerShell syntax OK.
+
+  git diff --check
+    PASS: no whitespace errors.
+
+  Direct environment checks:
+    cl.exe was not on the ordinary PATH, but the test harness completed its
+    temporary native build/test path successfully through its Visual Studio
+    discovery logic. No standalone lua.exe was on PATH; Lua execution was
+    performed through the Python lupa dependency used by run_tests.py.
+
+Not performed:
+
+  - Live MECCHA CHAMELEON launch or multiplayer verification.
+  - Real UE4SS DLL callback-registration smoke test.
+  - Installer failure/rollback tests.
+  - Fuzzing or boundary tests for native point arithmetic.
+  - Concurrent callback/frame mutation tests.
+
+================================================================================
+PRIORITIZED REMEDIATION PLAN
+================================================================================
+
+1. Fix native int32 overflow handling and add boundary tests.
+2. Make installer updates staged, validated, and rollback-safe.
+3. Harden or remove the prefix export fallback; validate supported UE4SS ABI.
+4. Add stats-write failure detection and prevent stale stats acceptance.
+5. Decide/document native-hook recovery semantics after CmdDisable.
+6. Add installer, Lua integration, lifecycle, and real UE4SS registration tests.
+7. Fix hotkey reload semantics or clearly require restart for hotkey changes.
+8. Update/retire stale AUDIT_REVIEW.txt and old MODLOG verification numbers.
+9. Correct __TIMESTAMP__ terminology and expand config validation.
+
+================================================================================
+END OF FULL AUDIT
+================================================================================

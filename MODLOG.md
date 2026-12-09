@@ -26,5 +26,33 @@ Text report: `AUDIT.txt` (17 findings, all fixed).
 - **Policy**: `supports_mods` is derived from `SessionTag` (dead branch fixed); LAN/listen without online session is opt-in via `allow_lan_without_session` (default fail-closed); session inspection is throttled/cached (~2 s) instead of every 250 ms.
 - **Config**: split into `config_defaults.lua` (shipped, overwritten) + `config.lua` (user overrides, preserved), so new options propagate on update; installer restores user config in a `finally` block.
 - **Misc**: explicit `normalize_size_key`, anchored size parser, `SetVisibility` enum constants, VS 2026 paths, Python 3.8+ compatible tests, documented empty `enabled.txt`.
-- **Action required**: rebuild `bin/SizeScoreHook.dll` (`native/build.bat`) — the checked-in DLL predates these changes — then run `python tests/run_tests.py`.
+- **Action required**: rebuild `bin/SizeScoreHook.dll` (`native/build.bat`) — the checked-in DLL predates these changes — then run `python tests/run_tests.py`. *(Historical note: superseded by the later rebuild and the `FULL_AUDIT.txt` remediation below; `AUDIT.txt` and `AUDIT_REVIEW.txt` are preserved as historical snapshots.)*
 
+## 2026-12-09 — Full Audit Remediation (`FULL_AUDIT.txt`)
+Authoritative current audit report: `FULL_AUDIT.txt` (historical snapshots: `AUDIT.txt`, `AUDIT_REVIEW.txt`).
+
+- **Native ABI, bounds & concurrency (`native/SizeScoreHook.cpp`, `native/build.bat`)**:
+  - Bounded `apply_scale_safe` (`MAX_BASE_POINTS = 1000000`) and pre-validated all point elements (`0 .. MAX_BASE_POINTS`) and `PlayerState*` slots to eliminate signed `int32_t` conversion UB on `INT32_MAX` / corrupt data.
+  - Replaced unsafe prefix-executed fallback with exact mangled `RegisterProcessLocalScriptFunctionPreCallback` verification, explicit UE4SS version allowlist (`4.0.0.0`), diagnostic-only prefix probe (`incompatible_pre_pls_export`), and SEH-wrapped registration (`call_reg_pls_seh`).
+  - Added runtime UE4SS GameThread enforcement (`RC::Unreal::IsInGameThread()`) in `process_frame_core`.
+  - Synchronized all `RuntimeConfig` publication and reads under `g_lock` (`SRWLOCK`), eliminating config reload races.
+  - Removed blind positional `OutParm` / `Locals` fallback; parameters must resolve by real `FProperty*` identity (`ForEachProperty` / `UStruct::FindProperty`) or verified `FProperty::GetOffset_Internal()` metadata, failing closed otherwise.
+  - Added atomic `stats.txt.tmp` -> `MoveFileExW` writes, strict IPC line/type validation, `config_gen` / `mult_gen` / `stats_seq` / `instance_id` counters, FNV-1a `checksum`, nonzero C++ error codes (`L == nullptr`), and latched `restart_required=1` after `CmdDisable` or ABI faults.
+  - Updated `build.bat` to emit `Mod/SizeScoreMod/bin/SizeScoreHook.sha256` alongside the embedded `SIZESCORE_SOURCE_SHA256` marker.
+- **Lua math, validation & runtime (`Mod/SizeScoreMod/Scripts/size_math.lua`, `main.lua`, `config_defaults.lua`, `config.lua`)**:
+  - Anchored `parse_size_from_show_text` (explicit `x`/`X`/`×` marker required) and tightened `parse_size_from_class_name` to reject version strings.
+  - Added `SizeMath.validate_and_normalize_config` and safe fallbacks for invalid types, modes, bounds, `min_multiplier > max_multiplier`, and malformed `size_overrides`.
+  - Made `write_text_file` atomic (`.tmp` + `.bak` swap), verified IPC generation/checksum acks before advancing `LastConfigSig` / `LastMultSig`, deleted/checked stale `stats.txt` during `init_native_hook()`, reconciled `LastSizeByPS` / `FallbackCarry` every tick against active `PlayerArray`, tightened session cache invalidation (`MainGamePhase` / `GameMode` + ~0.5 s lobby TTL), cached `ClassMetaCache` / `CachedHunterFn`, reduced steady-state `WriteStats` disk I/O, added bounded-backoff retry for `RegisterHook` / `NotifyOnNewObject`, and made old hotkey callbacks inert on `sizescore reload`.
+- **Installer (`Install-SizeScoreMod.ps1`)**:
+  - Added Steam / registry / `libraryfolders.vdf` game-path auto-detection (`-GameDir` override retained).
+  - Enforced pre-install DLL source/manifest SHA-256 freshness verification (auto-rebuilds when stale unless `-NoBuild` fails closed).
+  - Switched updates to pre-validated sibling staging + backup move + atomic swap + full-tree rollback on any error.
+- **Tests & Docs (`tests/`, `README.md`, `AUDIT.txt`, `AUDIT_REVIEW.txt`)**:
+  - Expanded test coverage to 119 `SizeMath` checks, 34 `main.lua` mocked UE4SS integration checks, 13 native C++ scenarios (including UB bounds, extra/reordered `OutParms`, IPC failures, `CmdDisable` latch, concurrency stress), 4 mock `UE4SS.dll` registration modes, real `UE4SS.dll` PE export check, 5 `Install-SizeScoreMod.ps1` install/rollback/uninstall tests, and default strict DLL freshness verification (`SIZESCORE_ALLOW_STALE_DLL=1` for diagnostic override).
+  - Verified on 2026-12-09 with:
+    - `cmd /c native\build.bat` -> OK
+    - `python tests/run_tests.py` -> PASS (`SizeMath checks=119 failures=0`, `MainIntegration checks=34 failures=0`, `Native hook C++ checks PASSED (13 scenarios)`, `UE4SS registration C++ checks PASSED (4 modes)`, `REAL UE4SS.dll PE EXPORTS OK`, `DLL source & manifest SHA-256 OK`, `INSTALLER TESTS PASSED (5 scenarios)`)
+    - `git diff --check` -> PASS
+  - Artifact hashes:
+    - `source_sha256=702189eca90536daa0b6a1e948ebdeeb87e1585eb83a771d01c7fb90b528ef61`
+    - `dll_sha256=7f6974774b6b222d867b666b8caba370fde3420c96223de183a53209281c6b4f`

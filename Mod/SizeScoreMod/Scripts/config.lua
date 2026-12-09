@@ -12,7 +12,7 @@
 --     max_multiplier = 3.0,
 --     size_overrides = { ["0.5"] = 0.5, ["1.5"] = 1.5 },
 --     allow_lan_without_session = false,
---     hotkey_toggle = false,
+--     hotkey_toggle = false, -- use `false` (not `nil`) to disable the hotkey
 -- }
 --
 -- See Mod/SizeScoreMod/Scripts/config_defaults.lua for the full list of keys

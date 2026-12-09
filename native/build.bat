@@ -51,4 +51,9 @@ if not exist "%~dp0..\Mod\SizeScoreMod\bin" mkdir "%~dp0..\Mod\SizeScoreMod\bin"
 cl.exe /nologo /O2 /W4 /MD /LD /EHsc /DSIZESCORE_SOURCE_SHA256=\"%SOURCE_SHA256%\" "%SIZESCORE_SOURCE%" /Fo:"%~dp0SizeScoreHook.obj" /Fe:"%~dp0..\Mod\SizeScoreMod\bin\SizeScoreHook.dll" version.lib /link /IMPLIB:"%~dp0SizeScoreHook.lib"
 set ERR=%errorlevel%
 del /q "%~dp0SizeScoreHook.obj" "%~dp0SizeScoreHook.lib" "%~dp0SizeScoreHook.exp" 2>nul
-exit /b %ERR%
+if not "%ERR%"=="0" exit /b %ERR%
+
+set "SIZESCORE_DLL=%~dp0..\Mod\SizeScoreMod\bin\SizeScoreHook.dll"
+set "SIZESCORE_MANIFEST=%~dp0..\Mod\SizeScoreMod\bin\SizeScoreHook.sha256"
+powershell.exe -NoProfile -Command "$dllBytes = [IO.File]::ReadAllBytes($env:SIZESCORE_DLL); $dllHash = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($dllBytes)).Replace('-', '').ToLowerInvariant(); $content = \"dll_sha256=$dllHash`nsource_sha256=%SOURCE_SHA256%`n\"; [IO.File]::WriteAllText($env:SIZESCORE_MANIFEST, $content, (New-Object System.Text.UTF8Encoding($false)))"
+exit /b %errorlevel%

@@ -1,3 +1,9 @@
+[HISTORICAL SNAPSHOT — SUPERSEDED BY FULL_AUDIT.txt AND MODLOG.md]
+Note: This file preserves the early 2026-12-09 audit report for history.
+Claims below (e.g., "all 17 fixed", MSVC __TIMESTAMP__ described as compile
+time, and stale-DLL warning) reflect that earlier snapshot and are superseded
+by FULL_AUDIT.txt and the subsequent remediation logged in MODLOG.md.
+
 ================================================================================
                 АУДИТ ПРОЕКТА SizeScoreMod — ОТЧЁТ
                             (с отметками об исправлении)

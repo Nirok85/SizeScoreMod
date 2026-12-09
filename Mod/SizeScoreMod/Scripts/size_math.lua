@@ -1,7 +1,57 @@
--- Pure Lua math, size parsing, scaling, and session policy helpers.
+-- Pure Lua math, size parsing, config validation, checksums, scaling, and session policy helpers.
 -- Designed to have zero UE4SS runtime dependencies so it can be unit-tested offline.
 
 local M = {}
+
+M.MAX_BASE_POINTS = 1000000
+
+M.DEFAULT_CONFIG = {
+    enabled = true,
+    multiplier_mode = "linear_with_overrides",
+    size_overrides = {},
+    min_multiplier = 0.1,
+    max_multiplier = 10.0,
+    rounding = "carry",
+    min_points = 0,
+    require_private_lobby = true,
+    respect_no_mods_tag = true,
+    allow_offline_solo = true,
+    allow_lan_without_session = false,
+    allow_degraded_fallback = false,
+    show_hud_badge = true,
+    hud_offset_x = 24,
+    hud_offset_y = 22,
+    hotkey_toggle = "F7",
+    debug_log = false,
+}
+
+local VALID_MULTIPLIER_MODES = {
+    linear = true,
+    linear_with_overrides = true,
+    table = true,
+}
+
+local VALID_ROUNDING_MODES = {
+    carry = true,
+    round = true,
+    floor = true,
+    ceil = true,
+}
+
+local BOOLEAN_KEYS = {
+    "enabled",
+    "require_private_lobby",
+    "respect_no_mods_tag",
+    "allow_offline_solo",
+    "allow_lan_without_session",
+    "allow_degraded_fallback",
+    "show_hud_badge",
+    "debug_log",
+}
+
+local function is_finite_number(v)
+    return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
 
 local function clamp(val, lo, hi)
     if val < lo then return lo end
@@ -9,13 +59,27 @@ local function clamp(val, lo, hi)
     return val
 end
 
+--- Compute deterministic 32-bit FNV-1a checksum over IPC lines (matching native C++).
+function M.fnv1a_32_lines(lines)
+    local h = 2166136261
+    if type(lines) ~= "table" then
+        return string.format("%08x", h)
+    end
+    for _, line in ipairs(lines) do
+        if type(line) == "string" and line ~= "" then
+            for i = 1, #line do
+                h = ((h ~ string.byte(line, i)) * 16777619) & 0xFFFFFFFF
+            end
+            h = ((h ~ 10) * 16777619) & 0xFFFFFFFF
+        end
+    end
+    return string.format("%08x", h)
+end
+
 --- Canonical override key for a numeric body size.
---- Integer-valued sizes -> "%.1f" (e.g. 1.0), everything else -> trimmed "%.2f"
---- (0.5, 1.5, 1.25). The previous implementation used a convoluted
---- "is integer" test that only produced correct keys by accident; this is the
---- explicit form.
+--- Integer-valued sizes -> "%.1f" (e.g. 1.0), everything else -> trimmed "%.2f" (0.5, 1.5, 1.25).
 function M.normalize_size_key(size_val)
-    if type(size_val) ~= "number" or size_val ~= size_val or size_val <= 0 then
+    if not is_finite_number(size_val) or size_val <= 0 then
         return nil
     end
     local rounded = math.floor(size_val * 100 + 0.5) / 100
@@ -31,41 +95,58 @@ end
 --- Examples:
 ---   ..._0point5_C -> 0.5
 ---   ..._1point5_C -> 1.5
----   BP_CharacterSampleSize_1_5 -> 1.5
+---   BP_CustomSurvivor_1_5 -> 1.5
+---   BP_Survivor_1.4_C -> 1.4
 ---   Cube_1.4 -> 1.4
 function M.parse_size_from_class_name(name)
     if type(name) ~= "string" or name == "" then
         return nil
     end
-    local a, b = name:match("(%d+)point(%d+)")
+    local clean = name:gsub("_C$", "")
+
+    local a, b = clean:match("^([0-9]+)point([0-9]+)$")
+    if not (a and b) then
+        a, b = clean:match("[_%-%.](%d+)point(%d+)$")
+    end
+    if not (a and b) then
+        a, b = clean:match("[_%-%.](%d+)point(%d+)[_%-%.]")
+    end
     if a and b then
         local v = tonumber(a .. "." .. b)
-        if v and v > 0 then return v end
+        if is_finite_number(v) and v > 0 and v <= 50 then return v end
     end
-    a, b = name:match("[_%-]x?(%d+)[_%.](%d+)[^%d]*$")
+
+    a, b = clean:match("[_%-][xX]?(%d+)_(%d+)$")
     if a and b then
         local v = tonumber(a .. "." .. b)
-        if v and v > 0 then return v end
+        if is_finite_number(v) and v > 0 and v <= 50 then return v end
     end
-    -- Dotted form must be anchored to a separator/end so version-like numbers
-    -- ("UE5.6") embedded in an arbitrary class name are not misread as a size.
-    a, b = name:match("[_%-xX](%d+)%.(%d+)[^%d]*$")
+
+    -- Dotted form requires a separator/x marker and end-of-class anchor so
+    -- version numbers ("Foo_UE5.6_Bar", "Build_1.2_Beta") are never misread.
+    a, b = clean:match("[_%-xX](%d+)%.(%d+)$")
     if a and b then
         local v = tonumber(a .. "." .. b)
-        if v and v > 0 then return v end
+        if is_finite_number(v) and v > 0 and v <= 50 then return v end
     end
+
     return nil
 end
 
---- Parse size from UI ShowText such as "x0.5", "x1.5", "1.4x", "x 1.7".
+--- Parse size from UI ShowText such as "x0.5", "x1.5", "1.4x", "x 1.7", "×0.5".
+--- Requires an explicit x/X/× marker and anchors the full trimmed text.
 function M.parse_size_from_show_text(text)
     if type(text) ~= "string" or text == "" then
         return nil
     end
-    local num = text:match("[xX×]?%s*(%d+%.%d+)") or text:match("[xX×]%s*(%d+)") or text:match("(%d+)%s*[xX×]")
+    local s = text:match("^%s*(.-)%s*$"):gsub("×", "x")
+    local num = s:match("^[xX]%s*(%d+%.%d+)$")
+        or s:match("^[xX]%s*(%d+)$")
+        or s:match("^(%d+%.%d+)%s*[xX]$")
+        or s:match("^(%d+)%s*[xX]$")
     if num then
         local v = tonumber(num)
-        if v and v > 0 then return v end
+        if is_finite_number(v) and v > 0 and v <= 50 then return v end
     end
     return nil
 end
@@ -73,32 +154,177 @@ end
 --- Estimate effective body size from live Unreal capsule/mesh geometry.
 --- Game baseline (Cube_1point0): CapsuleHalfHeight = 39.0, Mesh.RelativeScale3D.X = 0.6.
 function M.compute_scale_from_geometry(capsule_half_height, mesh_scale_x, actor_scale_z)
-    local az = (type(actor_scale_z) == "number" and actor_scale_z > 0) and actor_scale_z or 1.0
-    if type(capsule_half_height) == "number" and capsule_half_height > 0 then
+    local az = (is_finite_number(actor_scale_z) and actor_scale_z > 0) and actor_scale_z or 1.0
+    if is_finite_number(capsule_half_height) and capsule_half_height > 0 then
         local s = (capsule_half_height / 39.0) * az
         if s > 0.05 and s < 20.0 then
             return math.floor(s * 100 + 0.5) / 100
         end
     end
-    if type(mesh_scale_x) == "number" and mesh_scale_x > 0 then
+    if is_finite_number(mesh_scale_x) and mesh_scale_x > 0 then
         local s = (mesh_scale_x / 0.6) * az
         if s > 0.05 and s < 20.0 then
             return math.floor(s * 100 + 0.5) / 100
         end
     end
-    if type(actor_scale_z) == "number" and actor_scale_z > 0 and math.abs(actor_scale_z - 1.0) > 0.01 then
+    if is_finite_number(actor_scale_z) and actor_scale_z > 0 and math.abs(actor_scale_z - 1.0) > 0.01 then
         return math.floor(actor_scale_z * 100 + 0.5) / 100
     end
     return nil
 end
 
+--- Validate and normalize a merged config table against defaults.
+--- Returns (normalized_cfg, warnings_list). Never throws on malformed values.
+function M.validate_and_normalize_config(raw_cfg, fallback)
+    local base = type(fallback) == "table" and fallback or M.DEFAULT_CONFIG
+    local out = {}
+    local warnings = {}
+
+    local function warn(msg)
+        table.insert(warnings, msg)
+    end
+
+    if type(raw_cfg) ~= "table" then
+        raw_cfg = {}
+        warn("config root is not a table; using defaults")
+    end
+
+    for _, k in ipairs(BOOLEAN_KEYS) do
+        local v = raw_cfg[k]
+        if v == nil then
+            out[k] = base[k]
+        elseif type(v) == "boolean" then
+            out[k] = v
+        else
+            out[k] = base[k]
+            warn(string.format("invalid boolean for '%s' (%s); using default %s", k, tostring(v), tostring(base[k])))
+        end
+    end
+
+    if VALID_MULTIPLIER_MODES[raw_cfg.multiplier_mode] then
+        out.multiplier_mode = raw_cfg.multiplier_mode
+    else
+        out.multiplier_mode = base.multiplier_mode
+        if raw_cfg.multiplier_mode ~= nil then
+            warn(string.format("invalid multiplier_mode '%s'; using '%s'", tostring(raw_cfg.multiplier_mode), out.multiplier_mode))
+        end
+    end
+
+    if VALID_ROUNDING_MODES[raw_cfg.rounding] then
+        out.rounding = raw_cfg.rounding
+    else
+        out.rounding = base.rounding
+        if raw_cfg.rounding ~= nil then
+            warn(string.format("invalid rounding '%s'; using '%s'", tostring(raw_cfg.rounding), out.rounding))
+        end
+    end
+
+    local min_m = raw_cfg.min_multiplier
+    if is_finite_number(min_m) and min_m >= 0.01 and min_m <= 100.0 then
+        out.min_multiplier = min_m
+    else
+        out.min_multiplier = base.min_multiplier
+        if min_m ~= nil then
+            warn(string.format("invalid min_multiplier '%s'; using %s", tostring(min_m), tostring(out.min_multiplier)))
+        end
+    end
+
+    local max_m = raw_cfg.max_multiplier
+    if is_finite_number(max_m) and max_m >= 0.01 and max_m <= 100.0 then
+        out.max_multiplier = max_m
+    else
+        out.max_multiplier = base.max_multiplier
+        if max_m ~= nil then
+            warn(string.format("invalid max_multiplier '%s'; using %s", tostring(max_m), tostring(out.max_multiplier)))
+        end
+    end
+
+    if out.min_multiplier > out.max_multiplier then
+        warn(string.format("min_multiplier (%s) > max_multiplier (%s); resetting both to defaults (%s, %s)",
+            tostring(out.min_multiplier), tostring(out.max_multiplier),
+            tostring(base.min_multiplier), tostring(base.max_multiplier)))
+        out.min_multiplier = base.min_multiplier
+        out.max_multiplier = base.max_multiplier
+    end
+
+    local mp = raw_cfg.min_points
+    if is_finite_number(mp) and mp >= 0 and mp <= 100 and math.floor(mp) == mp then
+        out.min_points = mp
+    else
+        out.min_points = base.min_points
+        if mp ~= nil then
+            warn(string.format("invalid min_points '%s'; using %s", tostring(mp), tostring(out.min_points)))
+        end
+    end
+
+    for _, ok_k in ipairs({ "hud_offset_x", "hud_offset_y" }) do
+        local ov = raw_cfg[ok_k]
+        if is_finite_number(ov) and ov >= -4096 and ov <= 4096 then
+            out[ok_k] = ov
+        else
+            out[ok_k] = base[ok_k]
+            if ov ~= nil then
+                warn(string.format("invalid %s '%s'; using %s", ok_k, tostring(ov), tostring(out[ok_k])))
+            end
+        end
+    end
+
+    local hk = raw_cfg.hotkey_toggle
+    if hk == false or (type(hk) == "string" and hk ~= "") then
+        out.hotkey_toggle = hk
+    elseif hk == nil then
+        out.hotkey_toggle = base.hotkey_toggle
+    else
+        out.hotkey_toggle = base.hotkey_toggle
+        warn(string.format("invalid hotkey_toggle '%s'; using '%s'", tostring(hk), tostring(out.hotkey_toggle)))
+    end
+
+    local clean_ovr = {}
+    if raw_cfg.size_overrides == nil then
+        -- empty table default
+    elseif type(raw_cfg.size_overrides) ~= "table" then
+        warn(string.format("invalid size_overrides (expected table, got %s); using {}", type(raw_cfg.size_overrides)))
+    else
+        for k, v in pairs(raw_cfg.size_overrides) do
+            local key_ok = false
+            local norm_k = k
+            if type(k) == "string" and k ~= "" then
+                key_ok = true
+            elseif is_finite_number(k) and k > 0 then
+                norm_k = M.normalize_size_key(k)
+                key_ok = norm_k ~= nil
+            end
+            if not key_ok then
+                warn(string.format("ignoring invalid size_overrides key '%s'", tostring(k)))
+            elseif not is_finite_number(v) or v <= 0 or v > 100.0 then
+                warn(string.format("ignoring invalid size_overrides[%s] value '%s'", tostring(k), tostring(v)))
+            else
+                clean_ovr[norm_k] = v
+            end
+        end
+    end
+    out.size_overrides = clean_ovr
+
+    for k in pairs(raw_cfg) do
+        if out[k] == nil and k ~= "size_overrides" then
+            warn(string.format("ignoring unknown config key '%s'", tostring(k)))
+        end
+    end
+
+    return out, warnings
+end
+
 --- Resolve final multiplier for a given body size, config, and optional class name.
 function M.resolve_multiplier(size_val, cfg, class_name)
-    cfg = cfg or {}
-    local mode = cfg.multiplier_mode or "linear_with_overrides"
-    local overrides = cfg.size_overrides or {}
-    local min_m = type(cfg.min_multiplier) == "number" and cfg.min_multiplier or 0.1
-    local max_m = type(cfg.max_multiplier) == "number" and cfg.max_multiplier or 10.0
+    cfg = type(cfg) == "table" and cfg or {}
+    local mode = VALID_MULTIPLIER_MODES[cfg.multiplier_mode] and cfg.multiplier_mode or "linear_with_overrides"
+    local overrides = type(cfg.size_overrides) == "table" and cfg.size_overrides or {}
+    local min_m = (is_finite_number(cfg.min_multiplier) and cfg.min_multiplier >= 0.01) and cfg.min_multiplier or 0.1
+    local max_m = (is_finite_number(cfg.max_multiplier) and cfg.max_multiplier <= 100.0) and cfg.max_multiplier or 10.0
+    if min_m > max_m then
+        min_m = 0.1
+        max_m = 10.0
+    end
 
     local mult = nil
     if mode ~= "linear" then
@@ -107,7 +333,7 @@ function M.resolve_multiplier(size_val, cfg, class_name)
             -- longest pattern first, lexicographical tie-breaker.
             local matches = {}
             for pat, val in pairs(overrides) do
-                if type(pat) == "string" and type(val) == "number" and tonumber(pat) == nil and pat ~= "" then
+                if type(pat) == "string" and is_finite_number(val) and val > 0 and tonumber(pat) == nil and pat ~= "" then
                     if class_name:find(pat, 1, true) then
                         table.insert(matches, { pat = pat, val = val })
                     end
@@ -123,12 +349,12 @@ function M.resolve_multiplier(size_val, cfg, class_name)
                 mult = matches[1].val
             end
         end
-        if not mult and type(size_val) == "number" then
+        if not mult and is_finite_number(size_val) then
             local key = M.normalize_size_key(size_val)
-            if key and type(overrides[key]) == "number" then
+            if key and is_finite_number(overrides[key]) and overrides[key] > 0 then
                 mult = overrides[key]
             end
-            if not mult and type(overrides[size_val]) == "number" then
+            if not mult and is_finite_number(overrides[size_val]) and overrides[size_val] > 0 then
                 mult = overrides[size_val]
             end
         end
@@ -137,7 +363,7 @@ function M.resolve_multiplier(size_val, cfg, class_name)
     if not mult then
         if mode == "table" then
             mult = 1.0
-        elseif type(size_val) == "number" and size_val > 0 then
+        elseif is_finite_number(size_val) and size_val > 0 then
             mult = size_val
         else
             mult = 1.0
@@ -149,13 +375,16 @@ end
 
 --- Scale integer base points according to multiplier, carry state, rounding, and min_points.
 function M.scale_points(base_points, multiplier, carry, rounding, min_points)
-    carry = type(carry) == "number" and carry or 0.0
-    if type(base_points) ~= "number" or base_points <= 0 then
+    carry = is_finite_number(carry) and carry or 0.0
+    if carry < 0.0 then carry = 0.0 end
+    if carry > 0.999999 then carry = 0.999999 end
+
+    if not is_finite_number(base_points) or base_points <= 0 or base_points > M.MAX_BASE_POINTS then
         return 0, carry
     end
-    multiplier = (type(multiplier) == "number" and multiplier > 0) and multiplier or 1.0
-    rounding = rounding or "carry"
-    min_points = type(min_points) == "number" and min_points or 0
+    multiplier = (is_finite_number(multiplier) and multiplier > 0) and clamp(multiplier, 0.01, 100.0) or 1.0
+    rounding = VALID_ROUNDING_MODES[rounding] and rounding or "carry"
+    min_points = (is_finite_number(min_points) and min_points >= 0 and min_points <= 100) and math.floor(min_points) or 0
 
     local scaled_d
     local new_carry = carry
@@ -187,17 +416,8 @@ end
 
 --- Evaluate whether scaling should be enabled given authority, session settings, and config.
 --- Fail-closed whenever online/multiplayer session settings cannot be verified.
---- session_info: {
----   state = "active" | "no_session" | "no_subsystem" | "read_error",
----   has_session = bool,
----   settings_complete = bool|nil,
----   player_count = integer|nil,
----   is_private = bool|nil,
----   session_tag = string|nil,
----   supports_mods = bool|nil,
---- }
 function M.evaluate_session_policy(session_info, has_authority, cfg)
-    cfg = cfg or {}
+    cfg = type(cfg) == "table" and cfg or {}
     if not cfg.enabled then
         return false, "disabled_by_config"
     end
@@ -217,9 +437,6 @@ function M.evaluate_session_policy(session_info, has_authority, cfg)
             return false, "player_count_unknown"
         end
         if session_info.player_count > 1 then
-            -- LAN/listen games without an online session cannot be inspected for
-            -- privacy/tag guarantees. Fail closed by default; allow an explicit
-            -- opt-in via allow_lan_without_session for trusted LAN hosts.
             if cfg.allow_lan_without_session ~= true then
                 return false, "unverified_multiplayer_session"
             end
@@ -256,13 +473,10 @@ function M.evaluate_session_policy(session_info, has_authority, cfg)
 end
 
 -- WBP_LookPoint popup color thresholds (mirrored by the game UI).
--- Green: <= POPUP_TIER_GREEN_MAX, Cyan: > green and <= CYAN_MAX, Orange: above.
 M.POPUP_TIER_GREEN_MAX = 25
 M.POPUP_TIER_CYAN_MAX = 40
 
---- Classify an observation amount into the game's popup tier. Kept as an
---- explicit, testable reference of the WBP_LookPoint thresholds used for
---- diagnostics (the actual coloring is done by the game after the native hook).
+--- Classify an observation amount into the game's popup tier (reference helper for tests/diagnostics).
 function M.classify_popup_tier(points)
     if points > M.POPUP_TIER_CYAN_MAX then return "orange" end
     if points > M.POPUP_TIER_GREEN_MAX then return "cyan" end

@@ -39,13 +39,13 @@
 ## Быстрый старт
 
 1. Установите **UE4SS v4.0.0** в игру (см. [Требования](#требования)) — без него мод не загрузится.
-2. Скачайте репозиторий и запустите установщик:
+2. Скачайте репозиторий и запустите установщик (путь к Steam/игре определяется автоматически, либо задаётся через `-GameDir`):
 
    ```powershell
    .\Install-SizeScoreMod.ps1
    ```
 
-   Если игра лежит не в `D:\SteamLibrary\steamapps\common\MECCHA CHAMELEON`, укажите путь:
+   Если автоматический поиск не нашёл игру или нужно указать нестандартную папку:
 
    ```powershell
    .\Install-SizeScoreMod.ps1 -GameDir "C:\Program Files (x86)\Steam\steamapps\common\MECCHA CHAMELEON"
@@ -118,7 +118,7 @@
 ### Вариант A — установщик (рекомендуется)
 
 ```powershell
-# установка в путь по умолчанию
+# установка (путь к игре определяется автоматически через Steam/реестр)
 .\Install-SizeScoreMod.ps1
 
 # свой путь к игре
@@ -127,11 +127,14 @@
 # принудительно пересобрать нативную DLL из исходников (нужен MSVC)
 .\Install-SizeScoreMod.ps1 -BuildNative
 
+# запретить автосборку (установка завершится ошибкой, если DLL устарела или не прошла манифест)
+.\Install-SizeScoreMod.ps1 -NoBuild
+
 # удалить мод
 .\Install-SizeScoreMod.ps1 -Uninstall
 ```
 
-Скрипт сам проверит наличие `ue4ss\Mods`, скопирует файлы мода и **сохранит ваш `config.lua`** — личные настройки при обновлении не теряются.
+Установщик проверяет свежесть и манифест `SizeScoreHook.dll` (при наличии исходников автоматически пересобирает устаревшую DLL или завершается ошибкой под `-NoBuild`), собирает обновление во временную папку-соседа, валидирует дерево, сохраняет ваш `config.lua` и делает транзакционную замену с откатом всей предыдущей установки при любом сбое.
 
 > Если PowerShell блокирует запуск скрипта: `powershell -ExecutionPolicy Bypass -File .\Install-SizeScoreMod.ps1`
 
@@ -154,7 +157,8 @@ ue4ss\Mods\SizeScoreMod\
 │   ├── config_defaults.lua  <- поставляемые по умолчанию настройки (перезаписываются)
 │   └── config.lua           <- ваши переопределения (сохраняются)
 └── bin\
-    └── SizeScoreHook.dll    <- нативный пре-хук (перехват до расчёта очков)
+    ├── SizeScoreHook.dll    <- нативный пре-хук (перехват до расчёта очков)
+    └── SizeScoreHook.sha256 <- манифест SHA-256 бинарника и исходника
 ```
 
 ### Проверка, что мод загрузился
@@ -191,15 +195,15 @@ BP_FirstPersonCharacter_cLeon_Character_Hunter_C:AddtoViewDatas(Server)
 
 Порядок обработки одного вызова:
 
-1. **Разбор стека** — из `FFrame` берутся `OutParms`/`Locals`: массив точек, адреса `PlayerState`, контекст объекта. Работает и через `FOutParmRec` (штатный путь UE), и через позиционный разбор как запасной вариант.
+1. **Разбор стека** — из `FFrame` берутся `OutParms` (или `Locals` по проверенному смещению `FProperty::Offset_Internal`): параметры сопоставляются строго по реальному идентификатору `FProperty*` (`PlayerStates` и `Points` через UE4SS `ForEachProperty` / `UStruct::FindProperty`). Без подтверждённой идентичности параметров мод **отказывает в изменении (fail-closed)** и никогда не угадывает массивы «по позиции».
 2. **Проверка безопасности (fail-closed).** Перед каждым обращением к памяти:
-   - `VirtualQuery` — страница действительно читаемая/записываемая;
-   - каноничность указателей и выравнивание `PlayerState*`;
-   - инвариант `FFrame::Object == Context` (вызов пришёл от того объекта, который мы ждём);
-   - границы массива точек;
-   - весь блок обёрнут в SEH (`__try / __except`).
+   - проверка `RC::Unreal::IsInGameThread()` (контракт GameThread UE4SS; при вызове из другого потока хук отключается);
+   - `VirtualQuery` как проверка читаемости/записи указателей (не используется как примитив синхронизации);
+   - каноничность указателей и выравнивание каждого `PlayerState*`;
+   - инвариант `FFrame::Object == Context` и проверка допустимых границ очков (`0 .. 1_000_000`, защита от переполнения `int32_t` и UB);
+   - границы массивов и защита регистрации/парсинга через SEH (`__try / __except`).
 
-   Если хоть одна проверка не прошла — код возврата `FRAME_STATUS_*`, масштабирование для этого вызова пропускается, а счётчик отказов уходит в статистику (`abi_ok=0`). После серии отказов мод **отключает хук целиком**. Никаких «наполовину применённых» очков.
+   Если хоть одна проверка не прошла — код возврата `FRAME_STATUS_*`, масштабирование для этого вызова пропускается, а счётчик отказов уходит в статистику (`abi_ok=0`, `restart_required=1`). После сбоя ABI или `CmdDisable` мод **блокирует хук до перезапуска игры**. Никаких «наполовину применённых» очков.
 3. **Масштабирование на месте.** Каждая точка умножается на множитель владельца-прячущегося; для каждого игрока ведётся накопительный перенос дробной части (`rounding = "carry"`).
 4. **Дальше — штатная игра.** Уже масштабированные числа идут в `LookState`, в попапы, звуки, следы, рейтинг и итоги. Клиентам ничего дополнительно отправлять не нужно.
 
@@ -239,7 +243,7 @@ BP_FirstPersonCharacter_cLeon_Character_Hunter_C:AddtoViewDatas(Server)
 | `player_count_unknown` | неизвестно число игроков |
 | `offline_solo_disallowed` | одиночная игра запрещена конфигом |
 
-Играть можно в одиночке (`offline_local_authority`) и в приватном лобби (`private_lobby_allowed`). Для доверенного LAN есть осознанный опт-ин `allow_lan_without_session = true`.
+Играть можно в одиночке (`offline_local_authority`) и в приватном лобби (`private_lobby_allowed`). Для доверенного LAN есть осознанный опт-ин `allow_lan_without_session = true`. Проверка настроек сессии кэшируется для производительности и принудительно сбрасывается при смене `GameState`, числа игроков, фазы/режима игры; в лобби и при запрете кэш обновляется каждые ~0.5 с (в активном раунде — каждые ~2.0 с).
 
 ### Если нативная DLL недоступна
 
@@ -251,10 +255,11 @@ BP_FirstPersonCharacter_cLeon_Character_Hunter_C:AddtoViewDatas(Server)
 <summary>Технические детали: структуры и оффсеты</summary>
 
 - `FFrame`: `Node` (+0x10), `Object` (+0x18), `Code` (+0x20), `Locals` (+0x28), `OutParms` (+0x80) — вынесены в именованные константы с `static_assert` на размер указателя.
-- Экспорт `RegisterProcessLocalScriptFunctionPreCallback` ищется точно через `GetProcAddress`, а при промахе — сканированием таблицы экспортов по префиксу (`find_export_by_prefix`), что переживает смену mangled-имени.
-- Режим чтения `OutParms` (`FProperty*` vs позиционный) определяется автоматически и публикуется в `runtime\stats.txt` как `outparam_mode`.
-- В DLL вшивается `build_stamp` (дата компиляции) и SHA-256 исходника — тест сверяет их, чтобы в репозитории не оказалась устаревшая сборка.
-- Lua передаёт настройки в нативный код через файлы `runtime\config.cfg` и `runtime\multipliers.cfg` (и следом вызывает `CmdConfigure` / `CmdSyncMultipliers`), а статистику читает обратно из `runtime\stats.txt`. Каталог `runtime\` создаётся самим модом.
+- Экспорт `RegisterProcessLocalScriptFunctionPreCallback` проверяется только по **точному mangled-имени** сигнатуры `void(UObject*, FFrame&, void*)` после проверки версии `UE4SS.dll` по белому списку (`4.0.0.0`); префиксное сканирование используется только для диагностики (`incompatible_pre_pls_export`) и никогда не вызывает недоказанный экспорт. Сама регистрация защищена границей SEH.
+- Параметры `PlayerStates` и `Points` связываются строго по `FProperty*` (`outparam_mode=1`), с разрешением через Lua `ForEachProperty` или C++ `UStruct::FindProperty`.
+- Конфигурация `RuntimeConfig` считывается под `SRWLOCK`, а IPC-файлы (`runtime\config.cfg`, `runtime\multipliers.cfg`, `runtime\stats.txt`) пишутся атомарно через временный файл, содержат монотонные счётчики поколений (`config_gen`, `mult_gen`, `stats_seq`) и контрольную сумму FNV-1a (`checksum`).
+- В DLL вшивается `build_stamp` (`__TIMESTAMP__` — время последнего изменения исходника на момент сборки, **source-mtime-at-build**, может меняться после `git clone`) и `SIZESCORE_SOURCE_SHA256` (авторитетный SHA-256 содержимого исходника, сверяемый установщиком, манифестом `SizeScoreHook.sha256` и тестами).
+- Все поля `config.lua` валидируются после слияния с `config_defaults.lua`; неверные типы, неизвестные ключи или `min_multiplier > max_multiplier` безопасно сбрасываются к значениям по умолчанию с записью предупреждения в `UE4SS.log`.
 
 </details>
 
@@ -301,7 +306,7 @@ return {
 | `allow_degraded_fallback` | `false` | при отказе DLL перейти в режим `DEGRADED (LookState only)` вместо полного отключения |
 | `show_hud_badge` | `true` | показывать плашку статуса |
 | `hud_offset_x` / `hud_offset_y` | `24` / `22` | положение плашки на экране |
-| `hotkey_toggle` | `"F7"` | горячая клавиша вкл/выкл; `false` — отключить |
+| `hotkey_toggle` | `"F7"` | горячая клавиша вкл/выкл; `false` — отключить (не `nil`) |
 | `debug_log` | `false` | подробный лог в `UE4SS.log` |
 
 ---
@@ -319,14 +324,14 @@ return {
 | `SizeScore: DEGRADED (LookState only)` | DLL недоступна, работает ограниченный режим |
 | `SizeScore: ROUND END` | конец раунда |
 
-**Горячая клавиша:** `F7` — включить/выключить на лету (в логе: `Runtime scaling toggled`). Меняется через `hotkey_toggle`.
+**Горячая клавиша:** `F7` — включить/выключить на лету (в логе: `Runtime scaling toggled`). Меняется через `hotkey_toggle` (для отключения используйте `false`, а не `nil`). При `sizescore reload` старый колбэк сразу перестаёт срабатывать, а новая клавиша привязывается, если свободна (полное снятие регистрации клавиши в UE4SS v4 происходит при перезапуске игры).
 
 **Консоль UE4SS** (клавиша открытия зависит от настроек UE4SS; команды выполняются на хосте):
 
 ```
 sizescore status    # режим, политика, размеры и множители всех прячущихся, статистика нативного хука
 sizescore toggle    # вкл/выкл
-sizescore reload    # перечитать config.lua без перезапуска игры
+sizescore reload    # перечитать config.lua и горячую клавишу без перезапуска игры (восстановление нативного хука после CmdDisable/сбоя ABI требует перезапуска игры)
 sizescore reset     # сбросить счётчики и накопленные дробные остатки
 ```
 
@@ -392,7 +397,7 @@ sizescore reset     # сбросить счётчики и накопленны�
 .\native\build.bat
 ```
 
-Скрипт сам находит MSVC: сначала `cl.exe` в PATH, затем `vswhere`, затем стандартные пути Visual Studio **2019 / 2022 / 2026** (`vcvars64.bat`). Собирает `SizeScoreHook.cpp` в `Mod\SizeScoreMod\bin\SizeScoreHook.dll` (`/O2 /W4 /MD /LD`) и вшивает SHA-256 исходника для проверки свежести.
+Скрипт сам находит MSVC: сначала `cl.exe` в PATH, затем `vswhere`, затем стандартные пути Visual Studio **2019 / 2022 / 2026** (включая каталог `18` и `2026`, `vcvars64.bat`). Собирает `SizeScoreHook.cpp` в `Mod\SizeScoreMod\bin\SizeScoreHook.dll` (`/O2 /W4 /MD /LD`) и генерирует манифест `Mod\SizeScoreMod\bin\SizeScoreHook.sha256` со вшитым SHA-256 исходника и хешем DLL.
 
 Требуется «Desktop development with C++» (MSVC x64). Если VS нет — можно установить только **Build Tools**.
 
@@ -407,22 +412,30 @@ python .\tests\run_tests.py
 
 | Блок | Содержание |
 |---|---|
-| Lua-математика (`tests\test_size_math.lua`) | 78 проверок: парсинг размеров, приоритеты `size_overrides`, все режимы округления, консервация суммы при `carry`, политика лобби (публичное/приватное/LAN/no-mods) |
-| Синтаксис и конфиг | синтаксическая проверка всех `*.lua` (через Lua-рантайм `lupa`) и валидность ключей в `config_defaults.lua` |
-| Нативный код (`tests\test_native_hook.cpp`) | 8 сценариев: реальная загрузка `SizeScoreHook.dll`, моки `FFrame`/`OutParms`, отказы ABI, вызов настоящего callback-а |
-| Свежесть DLL | SHA-256 `SizeScoreHook.cpp` против вшитого в DLL; в строгом режиме (`SIZESCORE_STRICT_DLL_STAMP=1`) несовпадение — ошибка |
+| Lua-математика (`tests\test_size_math.lua`) | 119 проверок: парсинг размеров (без ложных срабатываний на версии), валидация схемы конфига, FNV-1a, приоритеты `size_overrides`, режимы округления, `carry`, политика лобби |
+| Интеграция `main.lua` (`tests\test_main_integration.lua`) | мок UE4SS API: жизненный цикл и ретраи хуков, смена мира и HUD, кэш сессии, сверка `PlayerState`, `sizescore reload` / смена клавиш, проверка провала `WriteStats` / устаревшего `stats.txt`, деградированный режим |
+| Синтаксис и конфиг | синтаксическая проверка всех `*.lua` (через `lupa`) и полная схема `config_defaults.lua` |
+| Нативный код (`tests\test_native_hook.cpp`) | 13 сценариев: реальная `SizeScoreHook.dll`, лишние/переставленные `OutParms`, защита от UB/`INT32_MAX`, ошибки IPC/чексим, `CmdDisable` и многопоточный стресс-тест |
+| Регистрация UE4SS (`tests\test_ue4ss_registration.cpp`) | 4 мок-сборки `UE4SS.dll` (валидная 4.0.0.0 + `FindProperty` + `IsInGameThread`, неверная версия 5.0.0.0, несовместимый префиксный экспорт, SEH при регистрации) + проверка PE-экспортов реальной `UE4SS.dll` |
+| Установщик (`Install-SizeScoreMod.ps1`) | 5 сценариев во временных каталогах: установка, обновление с сохранением `config.lua`, отказ на устаревшей DLL (`-NoBuild`), откат всего дерева при сбое замены, `-Uninstall` |
+| Свежесть DLL (строгий режим по умолчанию) | SHA-256 `SizeScoreHook.cpp` и хеш бинарника против DLL и `SizeScoreHook.sha256` (любое расхождение — ошибка; `SIZESCORE_ALLOW_STALE_DLL=1` только для локальной диагностики) |
 
 Ожидаемый вывод:
 
 ```
-SizeMath checks=78 failures=0
+SizeMath checks=119 failures=0
+...
 LUA UNIT TESTS PASSED
-Native hook C++ checks PASSED (8 scenarios)
-DLL source SHA-256 OK (...)
-ALL PYTHON, LUA, AND NATIVE C++ TESTS PASSED
+MainIntegration checks=34 failures=0
+LUA INTEGRATION TESTS PASSED
+Native hook C++ checks PASSED (13 scenarios)
+UE4SS registration C++ checks PASSED (4 modes)
+DLL source & manifest SHA-256 OK (...)
+INSTALLER TESTS PASSED (5 scenarios)
+ALL PYTHON, LUA, INSTALLER, AND NATIVE C++ TESTS PASSED
 ```
 
-Дополнительно в репозитории лежат [AUDIT.txt](AUDIT.txt) (полный аудит проекта, 17 пунктов с отметками об исправлении) и [MODLOG.md](MODLOG.md) (журнал разработки и проверки в игре).
+Дополнительно в репозитории лежат [FULL_AUDIT.txt](FULL_AUDIT.txt) (актуальный полный аудит проекта), исторические отчёты [AUDIT.txt](AUDIT.txt) / [AUDIT_REVIEW.txt](AUDIT_REVIEW.txt) и [MODLOG.md](MODLOG.md) (журнал разработки, исправлений и проверок).
 
 ---
 
@@ -438,17 +451,24 @@ SizeScoreMod/
 │   │   ├── size_math.lua           чистая математика (тестируется офлайн)
 │   │   ├── config_defaults.lua     значения по умолчанию (перезаписываются)
 │   │   └── config.lua              пользовательские переопределения
-│   └── bin/SizeScoreHook.dll       нативный пре-хук (собранная)
+│   └── bin/
+│       ├── SizeScoreHook.dll       нативный пре-хук (собранная)
+│       └── SizeScoreHook.sha256    манифест хешей DLL и исходника
 ├── native/
 │   ├── SizeScoreHook.cpp           исходник пре-хука
-│   └── build.bat                   сборка DLL через MSVC
+│   └── build.bat                   сборка DLL и манифеста через MSVC
 ├── tests/
 │   ├── run_tests.py                оркестратор тестов
-│   ├── test_size_math.lua          юнит-тесты Lua-математики
-│   └── test_native_hook.cpp        тесты реальной DLL
+│   ├── test_size_math.lua          юнит-тесты Lua-математики и валидации
+│   ├── test_main_integration.lua   интеграционные тесты main.lua с моками UE4SS
+│   ├── test_native_hook.cpp        тесты реальной DLL (13 сценариев)
+│   ├── test_ue4ss_registration.cpp тесты регистрации с мок-UE4SS.dll
+│   └── mock_ue4ss.cpp              мок UE4SS.dll для тестов ABI и регистрации
 ├── graphify-out/                   граф знаний по проекту (навигация по коду)
-├── AUDIT.txt                       аудит проекта и статус исправлений
-├── MODLOG.md                       журнал разработки
+├── FULL_AUDIT.txt                  актуальный аудит проекта
+├── AUDIT.txt                       исторический снимок раннего аудита
+├── AUDIT_REVIEW.txt                исторический снимок промежуточного ревью
+├── MODLOG.md                       журнал разработки и верификации
 └── README.md
 ```
 
