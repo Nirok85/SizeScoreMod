@@ -1,17 +1,17 @@
 # Graph Report - SizeScoreMod  (2026-12-10)
 
 ## Corpus Check
-- 17 files · ~73,627 words
+- 17 files · ~73,749 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 6 file(s) not represented in the graph (top: (none) 3, .dll 1, .sha256 1)
 
 ## Summary
-- 723 nodes · 1168 edges · 55 communities (41 shown, 14 thin omitted)
+- 724 nodes · 1169 edges · 55 communities (41 shown, 14 thin omitted)
 - Extraction: 93% EXTRACTED · 7% INFERRED · 0% AMBIGUOUS · INFERRED: 84 edges (avg confidence: 0.91)
 - Token cost: 32,430 input · 12,903 output
 
 ## Graph Freshness
-- Built from commit: `57082ea2`
+- Built from commit: `bf7aa76c`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -42,7 +42,7 @@
 - Install-SizeScoreMod.ps1
 - SizeScoreMod — 观察得分随躲藏者体型缩放
 - parse_multipliers_file
-- Live In-Game Verification (cLeon_game?listen)
+- native/build.bat
 - Fail-Closed Lobby Policy
 - CmdConfigure
 - CmdSyncMultipliers
@@ -98,8 +98,8 @@ Cohesion: 0.13
 Nodes (15): apply_scale_safe(), check_game_thread_seh(), check_target_frame_node_seh(), clamp_mult(), FnFindProperty, FnFNameCtor, FnIsInGameThread, is_data_class_status() (+7 more)
 
 ### Community 1 - "Native Pre-Hook SizeScoreHook.cpp / SizeScoreHook.dll"
-Cohesion: 0.15
-Nodes (13): Finding 12: classify_popup_tier Threshold Constants, Finding 16: Empty enabled.txt Documented as Marker, BP_FirstPersonCharacter_cLeon_Character_Hunter_C:AddtoViewDatas(Server) Hook Target, UE4SS Console Commands (sizescore status/toggle/reload/reset), DEGRADED (LookState only) Mode, enabled.txt Empty Marker File, Host-Side HUD Badge, Hunter:ShowEvent(Client) -> NI_LookPointTrail (+5 more)
+Cohesion: 0.11
+Nodes (16): Review Verdict: Lua Tests Pass, Full Test Run Fails on MSVC Discovery, MODLOG Verified Environment & Game Facts, Live In-Game Verification (cLeon_game?listen), MECCHA CHAMELEON (Steam AppID 4704690, PenguinHotel-Win64-Shipping.exe), Offline + Native C++ Test Suite Verification, UE4SS v4.0.0 (30afe5ff, dwmapi.dll proxy), BP_FirstPersonCharacter_cLeon_Character_Hunter_C:AddtoViewDatas(Server) Hook Target, UE4SS Console Commands (sizescore status/toggle/reload/reset) (+8 more)
 
 ### Community 2 - "Lua Runtime Main Loop"
 Cohesion: 0.10
@@ -110,16 +110,16 @@ Cohesion: 0.12
 Nodes (10): FakeLayoutBootstrap, FFrame, slots, init_fake_property_layout(), MockGetPsPropPtr(), MockGetPtsPropPtr(), TCallbackIterationData, dummy (+2 more)
 
 ### Community 4 - "run_tests.py"
-Cohesion: 0.13
-Nodes (22): native/build.bat, Finding 15: CmdDisable Export (disabled_by_lua), Finding 4: build_stamp=__TIMESTAMP__ and SHA-256 Freshness, Finding 17: Compiled DLL Kept in Source Tree with Freshness Check, Finding 1b: Export Name Prefix-Scan Fallback (find_export_by_prefix), Finding 3: Hardcoded FFrame Offsets and Positional OutParm Fallback, Finding 2: Missing Test of the Real FFrame& Path, AUDIT.txt Project Audit Report (17 findings, all fixed) (+14 more)
+Cohesion: 0.18
+Nodes (16): Finding 15: CmdDisable Export (disabled_by_lua), Finding 4: build_stamp=__TIMESTAMP__ and SHA-256 Freshness, Finding 17: Compiled DLL Kept in Source Tree with Freshness Check, Finding 1b: Export Name Prefix-Scan Fallback (find_export_by_prefix), Finding 3: Hardcoded FFrame Offsets and Positional OutParm Fallback, Finding 2: Missing Test of the Real FFrame& Path, AUDIT.txt Project Audit Report (17 findings, all fixed), Review 7: Minor C++ Notes (g_outparam_mode, find_export_by_prefix) (+8 more)
 
 ### Community 5 - "run_tests.py"
 Cohesion: 0.07
 Nodes (13): Test Dependency: lupa>=2.0, build_with_msvc(), _decode_partial(), discover_game_dirs(), find_real_ue4ss(), find_vcvars64(), installer_call(), make_fake_game() (+5 more)
 
 ### Community 6 - "Pure Size Math and Policy"
-Cohesion: 0.23
-Nodes (12): Finding 9: Explicit normalize_size_key Condition, Finding 13: Anchored Size Parser Pattern, clamp(), is_finite_number(), M.compute_scale_from_geometry(), M.normalize_size_key(), M.parse_size_from_class_name(), M.parse_size_from_show_text() (+4 more)
+Cohesion: 0.22
+Nodes (12): Finding 12: classify_popup_tier Threshold Constants, clamp(), is_finite_number(), M.compute_scale_from_geometry(), M.normalize_size_key(), M.parse_size_from_class_name(), M.parse_size_from_show_text(), M.resolve_multiplier() (+4 more)
 
 ### Community 7 - "Frame Validation Status Codes"
 Cohesion: 0.13
@@ -147,7 +147,7 @@ Nodes (29): CmdResetStats(), CmdTestResetLatch(), CmdTestSetGameThreadGuard(), f
 
 ### Community 16 - "[1.1.0] — 2026-12-09"
 Cohesion: 0.07
-Nodes (29): [1.0.0] — 2026-12-09, [1.0.1] — 2026-12-09, [1.1.0] — 2026-12-09, [1.1.1] — 2026-12-10, Changelog, [Unreleased], Безопасность / надёжность нативной DLL, Добавлено (+21 more)
+Nodes (30): [1.0.0] — 2026-12-09, [1.0.1] — 2026-12-09, [1.1.0] — 2026-12-09, [1.1.1] — 2026-12-10, Changelog, [Unreleased], Безопасность / надёжность нативной DLL, Добавлено (+22 more)
 
 ### Community 17 - "RuntimeConfig"
 Cohesion: 0.18
@@ -186,24 +186,24 @@ Cohesion: 0.11
 Nodes (18): ParsedMultipliers, enabled, file_checksum, instance_id, mult_gen, round_token, row_count, rows (+10 more)
 
 ### Community 27 - "Install-SizeScoreMod.ps1"
-Cohesion: 0.15
-Nodes (12): Mod/SizeScoreMod/Scripts/config.lua (user overrides), Review 3: hotkey_toggle = nil Does Not Disable the Hotkey, Assert-GameNotRunning(), Assert-Ue4ssInstalled(), Get-NormalizedSourceSha256(), Get-NormalizedTextFile(), Get-RawFileSha256(), Get-RunningGameProcesses() (+4 more)
+Cohesion: 0.14
+Nodes (13): Mod/SizeScoreMod/Scripts/config.lua (user overrides), Review 3: hotkey_toggle = nil Does Not Disable the Hotkey, Assert-GameNotRunning(), Assert-Ue4ssInstalled(), Get-NormalizedSourceSha256(), Get-NormalizedTextFile(), Get-RawFileSha256(), Get-RunningGameProcesses() (+5 more)
 
 ### Community 28 - "SizeScoreMod — 观察得分随躲藏者体型缩放"
-Cohesion: 0.06
-Nodes (32): CmdReenable(), Building from source and tests, Native DLL, Tests, HUD 指示器、热键与控制台, `runtime\status.txt` — 无需控制台的诊断, `runtime\trail.txt` — 最后一次 tick 的轨迹（用于分析崩溃）, SizeScoreMod — 观察得分随躲藏者体型缩放 (+24 more)
+Cohesion: 0.08
+Nodes (25): HUD 指示器、热键与控制台, `runtime\status.txt` — 无需控制台的诊断, `runtime\trail.txt` — 最后一次 tick 的轨迹（用于分析崩溃）, SizeScoreMod — 观察得分随躲藏者体型缩放, UE4SS 控制台：默认是关闭的, 仓库结构, 倍率 = 体型尺寸, 全部参数 (+17 more)
 
 ### Community 29 - "parse_multipliers_file"
 Cohesion: 0.21
 Nodes (14): fnv1a_32_bytes(), fnv1a_32_line(), has_control_bytes(), IpcLineCursor, data, len, pos, next_ipc_line() (+6 more)
 
-### Community 30 - "Live In-Game Verification (cLeon_game?listen)"
-Cohesion: 0.15
-Nodes (7): MODLOG Verified Environment & Game Facts, Live In-Game Verification (cLeon_game?listen), MECCHA CHAMELEON (Steam AppID 4704690, PenguinHotel-Win64-Shipping.exe), Offline + Native C++ Test Suite Verification, UE4SS v4.0.0 (30afe5ff, dwmapi.dll proxy), multiplier_mode = linear_with_overrides, Size-to-Multiplier Scaling Table
+### Community 30 - "native/build.bat"
+Cohesion: 0.25
+Nodes (9): native/build.bat, Finding 16: Empty enabled.txt Documented as Marker, Finding 9: Explicit normalize_size_key Condition, Review 1 (Blocking): VS '18' Path Removal Breaks Build and Tests, Finding 13: Anchored Size Parser Pattern, Finding 11: VS Path List and Python 3.8+ Compatibility, Misc Fix Summary (normalize_size_key, anchored parser, SetVisibility, VS 2026, enabled.txt), native/build.bat (+1 more)
 
 ### Community 31 - "Fail-Closed Lobby Policy"
-Cohesion: 0.20
-Nodes (8): allow_lan_without_session Config Key, Finding 8: Heavy Game-Thread Work Every 250 ms, read_session_info_cached + State.SessionCache, Review 4: read_session_info_cached Ignores GameState Object Change, Finding 5: Dead supports_mods Field, Policy Fix Summary (supports_mods, LAN opt-in, session cache), allow_lan_without_session Option, VirtualQuery Memory/ABI Validation (is_valid_mem)
+Cohesion: 0.15
+Nodes (8): allow_lan_without_session Config Key, Finding 8: Heavy Game-Thread Work Every 250 ms, read_session_info_cached + State.SessionCache, Review 4: read_session_info_cached Ignores GameState Object Change, Finding 5: Dead supports_mods Field, Policy Fix Summary (supports_mods, LAN opt-in, session cache), allow_lan_without_session Option, multiplier_mode = linear_with_overrides
 
 ### Community 32 - "CmdConfigure"
 Cohesion: 0.27
@@ -234,16 +234,16 @@ Cohesion: 0.50
 Nodes (4): SkipCode, SKIP_CODE_FRAME_UNREADABLE, SKIP_CODE_NONE, SKIP_CODE_NOT_TARGET_NODE
 
 ### Community 48 - "SizeScoreMod — look points scale with the hider's body size"
-Cohesion: 0.08
-Nodes (25): All parameters, Checking that the mod loaded, Configuration, Decoys (Decoy), HUD indicator, hotkey and console, If something doesn't work, Installation, License (+17 more)
+Cohesion: 0.06
+Nodes (33): CmdDisable(), CmdReenable(), All parameters, Building from source and tests, Checking that the mod loaded, Configuration, Decoys (Decoy), HUD indicator, hotkey and console (+25 more)
 
 ### Community 49 - "RegisterProcessLocalScriptFunctionPreCallback"
 Cohesion: 0.24
 Nodes (10): How it works internally, If the native DLL is unavailable, Lobby policy (fail-closed), Problem: a regular Lua hook fires too late, Rounding: why `+22, +23` and not `+23, +23`, Solution: native pre-hook, 原生 DLL 不可用时, 解决方案：原生预钩子 (+2 more)
 
 ### Community 50 - "CmdDisable"
-Cohesion: 0.29
-Nodes (6): CmdDisable(), CmdEnsureHook(), init_instance_id_locked(), is_supported_ue4ss_version(), set_abi_status(), skip_code_to_name()
+Cohesion: 0.33
+Nodes (5): CmdEnsureHook(), init_instance_id_locked(), is_supported_ue4ss_version(), set_abi_status(), skip_code_to_name()
 
 ### Community 51 - "EFindName"
 Cohesion: 0.29
@@ -259,13 +259,13 @@ Nodes (3): FCallbackOptions, a, b
 
 ## Knowledge Gaps
 - **222 isolated node(s):** `UE4SS Mod Enabled Marker (enabled.txt)`, `ROUND_CARRY`, `ROUND_CEIL`, `ROUND_FLOOR`, `ROUND_NEAREST` (+217 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 362 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 363 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
 - **14 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
-- **Why does `Native Pre-Hook SizeScoreHook.cpp / SizeScoreHook.dll` connect `Native Pre-Hook SizeScoreHook.cpp / SizeScoreHook.dll` to `SizeScoreHook.cpp`, `run_tests.py`, `run_tests.py`, `Install-SizeScoreMod.ps1`, `Live In-Game Verification (cLeon_game?listen)`, `Fail-Closed Lobby Policy`?**
+- **Why does `Native Pre-Hook SizeScoreHook.cpp / SizeScoreHook.dll` connect `Native Pre-Hook SizeScoreHook.cpp / SizeScoreHook.dll` to `SizeScoreHook.cpp`, `Install-SizeScoreMod.ps1`, `run_tests.py`, `native/build.bat`?**
   _High betweenness centrality (0.199) - this node is a cross-community bridge._
 - **Are the 2 inferred relationships involving `sync_state()` (e.g. with ``runtime\status.txt` — diagnostics without the console` and ``runtime\status.txt` — 无需控制台的诊断`) actually correct?**
   _`sync_state()` has 2 INFERRED edges - model-reasoned connections that need verification._
@@ -275,7 +275,7 @@ _Questions this graph is uniquely positioned to answer:_
   _Cohesion score 0.13043478260869565 - nodes in this community are weakly interconnected._
 - **Why does `Finding 15: CmdDisable Export (disabled_by_lua)` connect `run_tests.py` to `SizeScoreHook.cpp`, `Lua Runtime Main Loop`?**
   _High betweenness centrality (0.154) - this node is a cross-community bridge._
-- **Should `Lua Runtime Main Loop` be split into smaller, more focused modules?**
-  _Cohesion score 0.0979020979020979 - nodes in this community are weakly interconnected._
-- **Why does `SizeScoreMod — 观察得分随躲藏者体型缩放` connect `SizeScoreMod — 观察得分随躲藏者体型缩放` to `[1.1.0] — 2026-12-09`, `内部工作原理`?**
+- **Should `Native Pre-Hook SizeScoreHook.cpp / SizeScoreHook.dll` be split into smaller, more focused modules?**
+  _Cohesion score 0.11462450592885376 - nodes in this community are weakly interconnected._
+- **Why does `SizeScoreMod — 观察得分随躲藏者体型缩放` connect `SizeScoreMod — 观察得分随躲藏者体型缩放` to `[1.1.0] — 2026-12-09`, `SizeScoreMod — look points scale with the hider's body size`, `内部工作原理`?**
   _High betweenness centrality (0.066) - this node is a cross-community bridge._
