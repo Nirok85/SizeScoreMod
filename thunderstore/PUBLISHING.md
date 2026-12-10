@@ -3,39 +3,60 @@
 The package is published as **`goodteam/SizeScoreMod`** in the
 [MECCHA CHAMELEON community](https://thunderstore.io/c/meccha-chameleon/p/goodteam/SizeScoreMod/).
 
-## One-time setup
+## Token: already configured
+
+The service-account token is stored in the **user environment variable
+`THUNDERSTORE_TOKEN`** on this machine, so it does not need to be passed anywhere:
 
 ```powershell
-# official Thunderstore CLI (once per machine)
-dotnet tool install --global tcli
+# what is configured (already done, do not repeat unless rotating the token)
+[Environment]::SetEnvironmentVariable('THUNDERSTORE_TOKEN', '<service-account token>', 'User')
 ```
 
-Get a service-account token: <https://thunderstore.io> → avatar → **Settings → Teams** →
-`goodteam` → **Add service account** → copy the token (shown once).
+`publish.ps1` resolves it from `-Token`, then `$env:THUNDERSTORE_TOKEN`, then the
+user/machine environment (registry), so it works in new shells and from other projects
+too. Anything else that needs the token can read it the same way:
+
+```powershell
+$token = $env:THUNDERSTORE_TOKEN
+if (-not $token) { $token = [Environment]::GetEnvironmentVariable('THUNDERSTORE_TOKEN', 'User') }
+```
+
+To rotate the token: create a new service account on Thunderstore, set the variable again,
+and delete the old service account. The token is user-scoped and is never written to this
+repository.
+
+## One-time tool setup
+
+```powershell
+dotnet tool install --global tcli   # official Thunderstore CLI
+```
+
+`%USERPROFILE%\.dotnet\tools` is already on the user `PATH`.
 
 ## Publish a new version
 
 1. Bump `versionNumber` in [`../thunderstore.toml`](../thunderstore.toml) (SemVer, e.g. `1.1.2`).
-2. Build and validate the package locally:
+2. Validate the token and namespace (no publishing):
 
    ```powershell
-   tcli build
+   .\thunderstore\publish.ps1 -Check
    ```
 
-   The package lands in `thunderstore/build/goodteam-SizeScoreMod-<version>.zip`
-   (`manifest.json`, `README.md`, `icon.png` and `mod/…` with the mod payload).
-
+   It prints the account, the team (`goodteam`) and the version from `thunderstore.toml`.
 3. Publish:
 
    ```powershell
-   tcli publish --token <service-account token>
+   .\thunderstore\publish.ps1
    ```
 
-   `tcli publish` rebuilds the package itself, so the version in `thunderstore.toml`
-   is what gets uploaded. The upload signs the package with the token's team.
-
-4. Verify the page and, if the community requires it, wait for listing review:
+   The script rebuilds the package with `tcli` (output in `thunderstore/build/`), uploads it
+   and prints the package URL. No token argument is needed — it comes from the environment.
+4. Verify the page and wait for listing review if the community requires it:
    <https://thunderstore.io/c/meccha-chameleon/p/goodteam/SizeScoreMod/>.
+
+The same steps work in any other project: call `.\thunderstore\publish.ps1`, or invoke
+`tcli publish` with the token read from `THUNDERSTORE_TOKEN`.
 
 ## Package rules that matter here
 
