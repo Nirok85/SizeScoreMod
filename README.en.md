@@ -165,6 +165,15 @@ ue4ss\Mods\SizeScoreMod\
     └── SizeScoreHook.sha256 <- manifest of the binary and source SHA-256
 ```
 
+### Option C — Thunderstore (mod manager)
+
+The mod is also published in the [MECCHA CHAMELEON community on Thunderstore](https://thunderstore.io/c/meccha-chameleon/p/goodteam/SizeScoreMod/):
+install it through Thunderstore Mod Manager / r2modman — the manager pulls the
+`MecchaChameleon_UE4SS` dependency automatically. Note that the community overlay installs an
+experimental UE4SS build without `FileVersion 4.0.0.0`, while the native pre-hook requires
+official RE-UE4SS v4.0.0 — otherwise the mod shows `SizeScore: OFF (native_disarmed)`
+(see [If something doesn't work](#if-something-doesnt-work)).
+
 ### Checking that the mod loaded
 
 After starting the game, open `<Game>\Chameleon\Binaries\Win64\ue4ss\UE4SS.log` and find the lines:
@@ -549,6 +558,8 @@ SizeScoreMod/
 ├── FULL_AUDIT.txt                  historical audit snapshot (superseded)
 ├── AUDIT.txt                       historical snapshot of the early audit
 ├── AUDIT_REVIEW.txt                historical snapshot of the interim review
+├── thunderstore.toml               Thunderstore package config (tcli)
+├── thunderstore/                   Thunderstore README, icon and publishing guide
 ├── MODLOG.md                       development and verification log
 ├── README.md                       Russian version (primary, authoritative)
 ├── README.en.md                    English translation
@@ -565,6 +576,8 @@ SizeScoreMod/
 - The current version is **v1.1.1** (v1.1.0: 57 findings of audit v2; v1.1.1: isolation of two game instances + crash-trail).
 - Change history: [CHANGELOG.md](CHANGELOG.md).
 - Ready-made builds: [GitHub Releases](https://github.com/Nirok85/SizeScoreMod/releases).
+- Thunderstore: [goodteam/SizeScoreMod](https://thunderstore.io/c/meccha-chameleon/p/goodteam/SizeScoreMod/)
+  — install through the mod manager; the package is under community review.
 - **Minimal install package** — `SizeScoreMod-v1.1.1-minimal.zip` from the
   [v1.1.1-minimal release](https://github.com/Nirok85/SizeScoreMod/releases/tag/v1.1.1-minimal):
   it contains only what installation needs — the mod files, `Install-SizeScoreMod.ps1`,

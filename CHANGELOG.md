@@ -25,6 +25,21 @@
   повторная установка с сохранением пользовательского `config.lua`, удаление с бэкапом
   `config.lua` — все шаги прошли.
 
+### Публикация
+
+- **Опубликован на Thunderstore.** Пакет
+  [`goodteam/SizeScoreMod`](https://thunderstore.io/c/meccha-chameleon/p/goodteam/SizeScoreMod/)
+  версии 1.1.1 в сообществе MECCHA CHAMELEON: зависимость
+  `Thunderstore-MecchaChameleon_UE4SS-1.0.0`, категория Mods. Исходники пакета —
+  [`thunderstore.toml`](thunderstore.toml) и каталог [`thunderstore/`](thunderstore/)
+  (README для Thunderstore, иконка 256×256, [`PUBLISHING.md`](thunderstore/PUBLISHING.md));
+  сборка и загрузка — официальным `tcli`. Пакет проходит модерацию community.
+- **Важно про UE4SS.** Community-overlay ставит экспериментальную сборку UE4SS без
+  `FileVersion 4.0.0.0`, а нативный пре-хук принимает только официальный RE-UE4SS v4.0.0.
+  Поэтому при установке через мод-менеджер мод покажет `SizeScore: OFF (native_disarmed)`
+  (fail-closed); это описано в README пакета и в основном README, а для работы нужен
+  официальный UE4SS v4.0.0.
+
 ## [1.1.1] — 2026-12-10
 
 Исправления по следам отчёта о вылете при выборе размера тела (x1.4) в конфигурации

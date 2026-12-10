@@ -165,6 +165,13 @@ ue4ss\Mods\SizeScoreMod\
     └── SizeScoreHook.sha256 <- 二进制文件与源码文件的 SHA-256 清单
 ```
 
+### 方式 C — Thunderstore（模组管理器）
+
+模组也已发布到 [Thunderstore 的 MECCHA CHAMELEON 社区](https://thunderstore.io/c/meccha-chameleon/p/goodteam/SizeScoreMod/)：
+可通过 Thunderstore Mod Manager / r2modman 安装，管理器会自动拉取 `MecchaChameleon_UE4SS` 依赖。
+注意：社区 overlay 安装的是没有 `FileVersion 4.0.0.0` 的实验版 UE4SS，而原生预钩子需要官方
+RE-UE4SS v4.0.0，否则模组会显示 `SizeScore: OFF (native_disarmed)`（见 [如果出问题了](#如果出问题了)）。
+
 ### 检查模组是否已加载
 
 启动游戏后，打开 `<游戏>\Chameleon\Binaries\Win64\ue4ss\UE4SS.log` 并找到这些行：
@@ -549,6 +556,8 @@ SizeScoreMod/
 ├── FULL_AUDIT.txt                  历史审计快照（superseded）
 ├── AUDIT.txt                       早期审计的历史快照
 ├── AUDIT_REVIEW.txt                中期审查的历史快照
+├── thunderstore.toml               Thunderstore 包配置（tcli）
+├── thunderstore/                   Thunderstore README、图标与发布指南
 ├── MODLOG.md                       开发与验证日志
 ├── README.md                       俄语版本（主要、权威）
 ├── README.en.md                    英语译文
@@ -565,6 +574,8 @@ SizeScoreMod/
 - 当前版本——**v1.1.1**（v1.1.0：57 项审计 v2 的发现；v1.1.1：双游戏实例隔离 + crash-trail）。
 - 变更历史：[CHANGELOG.md](CHANGELOG.md)。
 - 现成构建：[GitHub Releases](https://github.com/Nirok85/SizeScoreMod/releases)。
+- Thunderstore：[goodteam/SizeScoreMod](https://thunderstore.io/c/meccha-chameleon/p/goodteam/SizeScoreMod/)
+  —— 通过模组管理器安装，该包正在社区审核中。
 - **最小安装包**——来自
   [v1.1.1-minimal 发布](https://github.com/Nirok85/SizeScoreMod/releases/tag/v1.1.1-minimal)
   的 `SizeScoreMod-v1.1.1-minimal.zip`：只包含安装所需内容——模组文件、`Install-SizeScoreMod.ps1`、

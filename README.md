@@ -165,6 +165,14 @@ ue4ss\Mods\SizeScoreMod\
     └── SizeScoreHook.sha256 <- манифест SHA-256 бинарника и исходника
 ```
 
+### Вариант C — Thunderstore (мод-менеджер)
+
+Мод опубликован в [MECCHA CHAMELEON на Thunderstore](https://thunderstore.io/c/meccha-chameleon/p/goodteam/SizeScoreMod/):
+установите его через Thunderstore Mod Manager / r2modman — менеджер сам подтянет зависимость
+`MecchaChameleon_UE4SS`. Учтите: community-overlay ставит экспериментальную сборку UE4SS без
+`FileVersion 4.0.0.0`, а нативному пре-хуку нужен официальный RE-UE4SS v4.0.0 — иначе мод
+покажет `SizeScore: OFF (native_disarmed)` (см. [Если что-то не работает](#если-что-то-не-работает)).
+
 ### Проверка, что мод загрузился
 
 После запуска игры откройте `<Игра>\Chameleon\Binaries\Win64\ue4ss\UE4SS.log` и найдите строки:
@@ -549,6 +557,8 @@ SizeScoreMod/
 ├── FULL_AUDIT.txt                  исторический снимок аудита (superseded)
 ├── AUDIT.txt                       исторический снимок раннего аудита
 ├── AUDIT_REVIEW.txt                исторический снимок промежуточного ревью
+├── thunderstore.toml               конфиг пакета Thunderstore (tcli)
+├── thunderstore/                   README, иконка и гайд по публикации для Thunderstore
 ├── MODLOG.md                       журнал разработки и верификации
 ├── README.md                       русская версия (основная, авторитетная)
 ├── README.en.md                    английский перевод
@@ -565,6 +575,8 @@ SizeScoreMod/
 - Текущая версия — **v1.1.1** (v1.1.0: 57 находок аудита v2; v1.1.1: изоляция двух экземпляров игры + crash-trail).
 - История изменений: [CHANGELOG.md](CHANGELOG.md).
 - Готовые сборки: [GitHub Releases](https://github.com/Nirok85/SizeScoreMod/releases).
+- Thunderstore: [goodteam/SizeScoreMod](https://thunderstore.io/c/meccha-chameleon/p/goodteam/SizeScoreMod/)
+  — установка через мод-менеджер, пакет проходит модерацию community.
 - **Минимальный установочный пакет** — `SizeScoreMod-v1.1.1-minimal.zip` из
   [релиза v1.1.1-minimal](https://github.com/Nirok85/SizeScoreMod/releases/tag/v1.1.1-minimal):
   в нём только необходимое для установки — файлы мода, `Install-SizeScoreMod.ps1`,

@@ -1,0 +1,35 @@
+# Thunderstore package definition for SizeScoreMod.
+#
+# Build:   tcli build
+# Publish: tcli publish --token <service-account token>
+# (bump versionNumber in both [package] here and Mod/SizeScoreMod/config_defaults.lua's
+#  release notes when shipping a new version)
+[config]
+schemaVersion = "0.0.1"
+
+[package]
+namespace = "goodteam"
+name = "SizeScoreMod"
+versionNumber = "1.1.1"
+description = "Watch points scale with the hider's body size: small hiders are worth less, big ones more. Native UE4SS pre-hook, host-side, private lobbies only."
+websiteUrl = "https://github.com/Nirok85/SizeScoreMod"
+containsNsfwContent = false
+
+[package.dependencies]
+"Thunderstore-MecchaChameleon_UE4SS" = "1.0.0"
+
+[build]
+icon = "./thunderstore/icon.png"
+readme = "./thunderstore/README.md"
+outdir = "./thunderstore/build"
+
+[[build.copy]]
+source = "./Mod/SizeScoreMod"
+target = "mod"
+
+[publish]
+repository = "https://thunderstore.io"
+communities = ["meccha-chameleon"]
+
+[publish.categories]
+meccha-chameleon = ["mods"]
