@@ -96,7 +96,7 @@ Audit: `AUDIT_v2.txt` (status per finding is at the top of that file). Baseline 
 - **Verified**: `SizeMath 153`, `MainIntegration 138`, `Native 16 scenarios + production DLL ABI checks`, `UE4SS 5 modes`, `Installer 14 scenarios`, real UE4SS PE exports, SHA-256 freshness — all green. Live lobby run: `allowed=1 private_lobby_allowed`, HUD `SizeScore: READY (lobby)`, `param_sizes=8,4`, `target_skips=224`, `instance_id` round-trip OK, F7 OFF/ON OK.
 - **Not verifiable solo**: an actual >=2-player hunt round (real point scaling, popups, leaderboard, in-round HUD), DEGRADED mode, and simultaneous two-instance runs remain unverified end-to-end.
 - **Artifact hashes**: `source_sha256=aef9b004b8c4a93f22de68df52264656cbd5cd917fa62196e9c5805bbfeffae3`, `build_script_sha256=4dd9855b833bb9a771c51b94f0f3e03698044513133233f654f167d8e9331077`, `dll_sha256=ac78dc2d6af595923dfa8e42b4d427b2f463615eff6f37e99a50fd09fab042a6`.
-## 2026-12-10 — Report: crash on body-size selection (x1.4) — diagnostics + multi-instance fixes (1.1.1)
+## 2026-12-10 — Report: crash on body-size selection (x1.4) — diagnostics + multi-instance fixes (v1.1.1)
 Context: the user reported a hard crash when choosing body size 1.4, with two game copies running on one PC.
 
 - **Crash analysis**: both dumps are access violations with garbage pointers — one reads inside `UE4SS.dll` (`0xC0000005` at `UE4SS.dll+0xC81B80`, bad address `0x17336A0CD29`), the other jumps to a non-module address (execute violation). `SizeScoreHook.dll` appears in **no** thread stack of either dump, and an earlier crash (before any of our fixes) has the same signature, so the native hook's writes are not implicated.
@@ -105,3 +105,9 @@ Context: the user reported a hard crash when choosing body size 1.4, with two ga
 - **Hardened**: clients no longer scan/read remote `Survivor` pawns (only the local pawn, which the HUD needs) — remote pawns are replicated/destroyed asynchronously during body changes, which is the risky class of stale-object access; the host roster signature no longer calls `pawn:GetClass()` every tick.
 - **Added**: `runtime\trail.txt` crash trail (`stage`/`phase`/`players`/`policy`/`instance_id`), preserved as `trail.prev.txt` on the next launch, because UE4SS truncates its log at startup.
 - **Verified**: `SizeMath 153`, `MainIntegration 138`, `Native 16 scenarios`, `UE4SS 5 modes`, `Installer 14 scenarios` — green; mod reinstalled into the game, single-instance lobby run healthy (`allowed=1 private_lobby_allowed`).
+
+## 2026-12-10 — Restored into the reinstalled game
+
+- The game was reinstalled by Steam into the C library (`C:\Program Files (x86)\Steam\steamapps\common\MECCHA CHAMELEON`, buildid `26941972`, same 185 238 016-byte exe). The old `D:\SteamLibrary\...` folder kept only `ue4ss\` with the loader disabled (`dwmapi.dll.disabled`) and this mod parked in `Mods_disabled\SizeScoreMod`.
+- UE4SS v4.0.0 (`30afe5ff`, `dwmapi.dll` proxy, unchanged `Mods` tree) was restored from that folder, then `Install-SizeScoreMod.ps1 -GameDir ...` installed the mod: UE4SS verified as `4.0.0.0`, DLL SHA-256 `ac78dc2d…` matches `SizeScoreHook.sha256`, no rebuild was needed.
+- Live smoke run through Steam: `Native ProcessLocalScriptFunction pre-hook armed (ue4ss=4.0.0.0, abi=ok, instance=AB42CBCBD53)`, `SizeScoreMod initialized`, `runtime\status.txt` shows `native_hook=1 abi_ok=1 restart_kind=none`, no Lua errors in `UE4SS.log`.
