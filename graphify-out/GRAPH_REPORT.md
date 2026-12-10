@@ -1,17 +1,17 @@
 # Graph Report - SizeScoreMod  (2026-12-10)
 
 ## Corpus Check
-- 15 files · ~64,468 words
+- 17 files · ~73,627 words
 - Verdict: corpus is large enough that graph structure adds value.
 - Unclassified: 6 file(s) not represented in the graph (top: (none) 3, .dll 1, .sha256 1)
 
 ## Summary
-- 651 nodes · 1068 edges · 48 communities (35 shown, 13 thin omitted)
-- Extraction: 94% EXTRACTED · 6% INFERRED · 0% AMBIGUOUS · INFERRED: 64 edges (avg confidence: 0.9)
+- 723 nodes · 1168 edges · 55 communities (41 shown, 14 thin omitted)
+- Extraction: 93% EXTRACTED · 7% INFERRED · 0% AMBIGUOUS · INFERRED: 84 edges (avg confidence: 0.91)
 - Token cost: 32,430 input · 12,903 output
 
 ## Graph Freshness
-- Built from commit: `5c62e86b`
+- Built from commit: `57082ea2`
 - Run `git rev-parse HEAD` and compare to check if the graph is stale.
 - Run `graphify update .` after code changes (no API cost).
 
@@ -29,7 +29,7 @@
 - Native Rounding Mode Enum
 - FArrayPropertyLayoutMirrorEditor
 - wmain
-- 2026-12-09 — Full Audit & Fixes
+- [1.1.0] — 2026-12-09
 - RuntimeConfig
 - test_main_integration.lua
 - FArrayPropertyLayoutMirrorShipping
@@ -40,7 +40,7 @@
 - ParsedConfig
 - ParsedMultipliers
 - Install-SizeScoreMod.ps1
-- [1.1.0] — 2026-12-09
+- SizeScoreMod — 观察得分随躲藏者体型缩放
 - parse_multipliers_file
 - Live In-Game Verification (cLeon_game?listen)
 - Fail-Closed Lobby Policy
@@ -51,13 +51,20 @@
 - FFieldLayoutMirror
 - invoke_reg_pls_seh
 - SkipCode
+- SizeScoreMod — look points scale with the hider's body size
+- RegisterProcessLocalScriptFunctionPreCallback
+- CmdDisable
+- EFindName
+- 内部工作原理
+- FCallbackOptions
+- FProperty
 
 ## God Nodes (most connected - your core abstractions)
-1. `sync_state()` - 27 edges
+1. `sync_state()` - 29 edges
 2. `FArrayPropertyLayoutMirrorEditor` - 26 edges
 3. `FArrayPropertyLayoutMirrorShipping` - 24 edges
-4. `is_valid()` - 23 edges
-5. `FPropertyLayoutMirrorEditor` - 23 edges
+4. `FPropertyLayoutMirrorEditor` - 23 edges
+5. `is_valid()` - 23 edges
 6. `FPropertyLayoutMirrorShipping` - 21 edges
 7. `ParsedConfig` - 20 edges
 8. `wmain()` - 19 edges
@@ -65,16 +72,16 @@
 10. `process_frame_core()` - 17 edges
 
 ## Surprising Connections (you probably didn't know these)
+- ``runtime\status.txt` — diagnostics without the console` --references--> `sync_state()`  [INFERRED]
+  README.en.md → Mod/SizeScoreMod/Scripts/main.lua
+- ``runtime\status.txt` — 无需控制台的诊断` --references--> `sync_state()`  [INFERRED]
+  README.zh-CN.md → Mod/SizeScoreMod/Scripts/main.lua
 - `Architecture & Security Hardening` --references--> `read_session_info()`  [INFERRED]
   MODLOG.md → Mod/SizeScoreMod/Scripts/main.lua
-- `Verification Summary` --references--> `FFrame`  [INFERRED]
-  MODLOG.md → native/SizeScoreHook.cpp
-- `Сборка DLL и автотесты` --references--> `FFrame`  [INFERRED]
-  README.md → native/SizeScoreHook.cpp
-- `2026-12-09 — Full Audit & Fixes` --references--> `CmdDisable()`  [INFERRED]
-  MODLOG.md → native/SizeScoreHook.cpp
-- `Как это работает внутри и гарантии безопасности` --references--> `is_valid_mem()`  [INFERRED]
-  README.md → native/SizeScoreHook.cpp
+- `[1.0.1] — 2026-12-09` --references--> `IsInGameThread()`  [INFERRED]
+  CHANGELOG.md → tests/mock_ue4ss.cpp
+- `[1.0.1] — 2026-12-09` --references--> `RegisterProcessLocalScriptFunctionPreCallback()`  [INFERRED]
+  CHANGELOG.md → tests/mock_ue4ss.cpp
 
 ## Import Cycles
 - None detected.
@@ -84,7 +91,7 @@
 - **Fail-Closed Session Policy Set** — readme_fail_closed_policy, readme_allow_lan_without_session, readme_searchtag_37_no_mods_gate, readme_allow_degraded_fallback [INFERRED 0.85]
 - **Native Pre-Hook ABI/Memory Safety Stack** — readme_native_pre_hook, readme_register_process_local_script_pre_callback, readme_addtoviewdatas_hook, readme_virtualquery_abi_validation [INFERRED 0.85]
 
-## Communities (48 total, 13 thin omitted)
+## Communities (55 total, 14 thin omitted)
 
 ### Community 0 - "SizeScoreHook.cpp"
 Cohesion: 0.13
@@ -99,8 +106,8 @@ Cohesion: 0.10
 Nodes (63): Finding 10: VIS_HIDDEN/VIS_HIT_TEST_INVISIBLE Constants, Исправлено (критичное), absorb_native_stats(), addr_hex(), append_instance_id_line(), apply_mult_hysteresis(), can_attempt_hook(), check_has_authority() (+55 more)
 
 ### Community 3 - "mock_ue4ss.cpp"
-Cohesion: 0.07
-Nodes (22): [1.0.1] — 2026-12-09, EFindName, FNAME_Add, FNAME_Find, FakeLayoutBootstrap, FCallbackOptions, a, b (+14 more)
+Cohesion: 0.12
+Nodes (10): FakeLayoutBootstrap, FFrame, slots, init_fake_property_layout(), MockGetPsPropPtr(), MockGetPtsPropPtr(), TCallbackIterationData, dummy (+2 more)
 
 ### Community 4 - "run_tests.py"
 Cohesion: 0.13
@@ -135,12 +142,12 @@ Cohesion: 0.08
 Nodes (26): FArrayPropertyLayoutMirrorEditor, array_dim, array_flags, blueprint_replication_condition, class_private, destructor_link_next, element_size, flags_private (+18 more)
 
 ### Community 14 - "wmain"
-Cohesion: 0.07
-Nodes (30): CmdReenable(), CmdResetStats(), CmdTestResetLatch(), CmdTestSetGameThreadGuard(), fnv1a_text_lines(), init_fake_array_property(), MockFFrame, slots (+22 more)
+Cohesion: 0.08
+Nodes (29): CmdResetStats(), CmdTestResetLatch(), CmdTestSetGameThreadGuard(), fnv1a_text_lines(), init_fake_array_property(), MockFFrame, slots, read_file_str() (+21 more)
 
-### Community 16 - "2026-12-09 — Full Audit & Fixes"
-Cohesion: 0.16
-Nodes (14): 2026-12-09 — Full Audit & Fixes, Architecture & Security Hardening, Environment & Game Facts (Verified), SizeScoreMod — Mod Log, Verification Summary, FFrame, OnPreProcessLocalScript(), SizeScoreTestInvokeCallback() (+6 more)
+### Community 16 - "[1.1.0] — 2026-12-09"
+Cohesion: 0.07
+Nodes (29): [1.0.0] — 2026-12-09, [1.0.1] — 2026-12-09, [1.1.0] — 2026-12-09, [1.1.1] — 2026-12-10, Changelog, [Unreleased], Безопасность / надёжность нативной DLL, Добавлено (+21 more)
 
 ### Community 17 - "RuntimeConfig"
 Cohesion: 0.18
@@ -182,9 +189,9 @@ Nodes (18): ParsedMultipliers, enabled, file_checksum, instance_id, mult_gen, ro
 Cohesion: 0.15
 Nodes (12): Mod/SizeScoreMod/Scripts/config.lua (user overrides), Review 3: hotkey_toggle = nil Does Not Disable the Hotkey, Assert-GameNotRunning(), Assert-Ue4ssInstalled(), Get-NormalizedSourceSha256(), Get-NormalizedTextFile(), Get-RawFileSha256(), Get-RunningGameProcesses() (+4 more)
 
-### Community 28 - "[1.1.0] — 2026-12-09"
-Cohesion: 0.15
-Nodes (12): [1.0.0] — 2026-12-09, [1.1.0] — 2026-12-09, [1.1.1] — 2026-12-10, Changelog, Безопасность / надёжность нативной DLL, Добавлено, Добавлено, Документация (+4 more)
+### Community 28 - "SizeScoreMod — 观察得分随躲藏者体型缩放"
+Cohesion: 0.06
+Nodes (32): CmdReenable(), Building from source and tests, Native DLL, Tests, HUD 指示器、热键与控制台, `runtime\status.txt` — 无需控制台的诊断, `runtime\trail.txt` — 最后一次 tick 的轨迹（用于分析崩溃）, SizeScoreMod — 观察得分随躲藏者体型缩放 (+24 more)
 
 ### Community 29 - "parse_multipliers_file"
 Cohesion: 0.21
@@ -200,19 +207,19 @@ Nodes (8): allow_lan_without_session Config Key, Finding 8: Heavy Game-Thread Wo
 
 ### Community 32 - "CmdConfigure"
 Cohesion: 0.27
-Nodes (10): extract_and_validate_frame_seh(), FScriptArray, Data, Max, Num, is_canonical_ptr(), is_valid_mem(), probe_param_property_seh() (+2 more)
+Nodes (11): CmdConfigure(), extract_and_validate_frame_seh(), FScriptArray, Data, Max, Num, is_canonical_ptr(), is_valid_mem() (+3 more)
 
 ### Community 33 - "CmdSyncMultipliers"
-Cohesion: 0.21
-Nodes (18): CmdConfigure(), CmdDisable(), CmdEnsureHook(), CmdSyncMultipliers(), CmdTestSetModRoot(), CmdWriteStats(), ensure_runtime_dir(), fmt_path() (+10 more)
+Cohesion: 0.42
+Nodes (10): CmdSyncMultipliers(), CmdTestSetModRoot(), CmdWriteStats(), ensure_runtime_dir(), fmt_path(), make_runtime_path(), make_stats_tmp_path(), replace_stats_file() (+2 more)
 
 ### Community 34 - "PlayerEntry"
 Cohesion: 0.20
 Nodes (10): find_entry(), PlayerEntry, base_total, carry, hits, label, mult, ps_addr (+2 more)
 
 ### Community 35 - "c_locale"
-Cohesion: 0.29
-Nodes (5): c_locale(), emit_stats_line(), fmt_line(), parse_double_strict(), read_ue4ss_version()
+Cohesion: 0.25
+Nodes (6): c_locale(), emit_stats_line(), fmt_line(), parse_double_strict(), read_ipc_file(), read_ue4ss_version()
 
 ### Community 36 - "FFieldLayoutMirror"
 Cohesion: 0.25
@@ -226,25 +233,49 @@ Nodes (4): call_reg_pls(), FnRegPLS, invoke_reg_pls_inner(), invoke_reg_pls_seh(
 Cohesion: 0.50
 Nodes (4): SkipCode, SKIP_CODE_FRAME_UNREADABLE, SKIP_CODE_NONE, SKIP_CODE_NOT_TARGET_NODE
 
+### Community 48 - "SizeScoreMod — look points scale with the hider's body size"
+Cohesion: 0.08
+Nodes (25): All parameters, Checking that the mod loaded, Configuration, Decoys (Decoy), HUD indicator, hotkey and console, If something doesn't work, Installation, License (+17 more)
+
+### Community 49 - "RegisterProcessLocalScriptFunctionPreCallback"
+Cohesion: 0.24
+Nodes (10): How it works internally, If the native DLL is unavailable, Lobby policy (fail-closed), Problem: a regular Lua hook fires too late, Rounding: why `+22, +23` and not `+23, +23`, Solution: native pre-hook, 原生 DLL 不可用时, 解决方案：原生预钩子 (+2 more)
+
+### Community 50 - "CmdDisable"
+Cohesion: 0.29
+Nodes (6): CmdDisable(), CmdEnsureHook(), init_instance_id_locked(), is_supported_ue4ss_version(), set_abi_status(), skip_code_to_name()
+
+### Community 51 - "EFindName"
+Cohesion: 0.29
+Nodes (5): EFindName, FNAME_Add, FNAME_Find, FName, data
+
+### Community 52 - "内部工作原理"
+Cohesion: 0.50
+Nodes (4): 内部工作原理, 取整：为什么是 `+22, +23` 而不是 `+23, +23`, 大厅策略（fail-closed）, 问题：普通 Lua 钩子触发得太晚
+
+### Community 53 - "FCallbackOptions"
+Cohesion: 0.67
+Nodes (3): FCallbackOptions, a, b
+
 ## Knowledge Gaps
 - **222 isolated node(s):** `UE4SS Mod Enabled Marker (enabled.txt)`, `ROUND_CARRY`, `ROUND_CEIL`, `ROUND_FLOOR`, `ROUND_NEAREST` (+217 more)
-  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 317 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
-- **13 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
+  These have ≤1 connection - possible missing edges or undocumented components. (Counts symbols only; 362 node(s) total have ≤1 connection when file, concept and rationale nodes are included.)
+- **14 thin communities (<3 nodes) omitted from report** — run `graphify query` to explore isolated nodes.
 
 ## Suggested Questions
 _Questions this graph is uniquely positioned to answer:_
 
 - **Why does `Native Pre-Hook SizeScoreHook.cpp / SizeScoreHook.dll` connect `Native Pre-Hook SizeScoreHook.cpp / SizeScoreHook.dll` to `SizeScoreHook.cpp`, `run_tests.py`, `run_tests.py`, `Install-SizeScoreMod.ps1`, `Live In-Game Verification (cLeon_game?listen)`, `Fail-Closed Lobby Policy`?**
-  _High betweenness centrality (0.213) - this node is a cross-community bridge._
+  _High betweenness centrality (0.199) - this node is a cross-community bridge._
+- **Are the 2 inferred relationships involving `sync_state()` (e.g. with ``runtime\status.txt` — diagnostics without the console` and ``runtime\status.txt` — 无需控制台的诊断`) actually correct?**
+  _`sync_state()` has 2 INFERRED edges - model-reasoned connections that need verification._
 - **What connects `UE4SS Mod Enabled Marker (enabled.txt)`, `ROUND_CARRY`, `ROUND_CEIL` to the rest of the system?**
   _222 weakly-connected nodes found - possible documentation gaps or missing edges._
 - **Should `SizeScoreHook.cpp` be split into smaller, more focused modules?**
   _Cohesion score 0.13043478260869565 - nodes in this community are weakly interconnected._
 - **Why does `Finding 15: CmdDisable Export (disabled_by_lua)` connect `run_tests.py` to `SizeScoreHook.cpp`, `Lua Runtime Main Loop`?**
-  _High betweenness centrality (0.191) - this node is a cross-community bridge._
+  _High betweenness centrality (0.154) - this node is a cross-community bridge._
 - **Should `Lua Runtime Main Loop` be split into smaller, more focused modules?**
   _Cohesion score 0.0979020979020979 - nodes in this community are weakly interconnected._
-- **Why does `FArrayPropertyLayoutMirrorEditor` connect `FArrayPropertyLayoutMirrorEditor` to `SizeScoreHook.cpp`?**
-  _High betweenness centrality (0.072) - this node is a cross-community bridge._
-- **Should `mock_ue4ss.cpp` be split into smaller, more focused modules?**
-  _Cohesion score 0.07058823529411765 - nodes in this community are weakly interconnected._
+- **Why does `SizeScoreMod — 观察得分随躲藏者体型缩放` connect `SizeScoreMod — 观察得分随躲藏者体型缩放` to `[1.1.0] — 2026-12-09`, `内部工作原理`?**
+  _High betweenness centrality (0.066) - this node is a cross-community bridge._
