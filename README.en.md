@@ -564,10 +564,15 @@ SizeScoreMod/
 
 - The current version is **v1.1.1** (v1.1.0: 57 findings of audit v2; v1.1.1: isolation of two game instances + crash-trail).
 - Change history: [CHANGELOG.md](CHANGELOG.md).
-- Ready-made builds (mod ZIP + installer + audit report): [GitHub Releases](https://github.com/Nirok85/SizeScoreMod/releases).
-- Installing from a release: download `SizeScoreMod-v1.1.1.zip`, unpack the `SizeScoreMod` folder
-  into `<Game>\Chameleon\Binaries\Win64\ue4ss\Mods\`, or run `Install-SizeScoreMod.ps1`
-  from the installer archive (it will check UE4SS itself and lay out the files).
+- Ready-made builds: [GitHub Releases](https://github.com/Nirok85/SizeScoreMod/releases).
+- **Minimal install package** — `SizeScoreMod-v1.1.1-minimal.zip` from the
+  [v1.1.1-minimal release](https://github.com/Nirok85/SizeScoreMod/releases/tag/v1.1.1-minimal):
+  it contains only what installation needs — the mod files, `Install-SizeScoreMod.ps1`,
+  the license and a three-language `INSTALL.md`, with no audit reports or tests.
+  Unpack it, close the game and run the installer; or copy the `Mod\SizeScoreMod` folder
+  into `<Game>\Chameleon\Binaries\Win64\ue4ss\Mods\` manually.
+- A separate mod ZIP without the installer and instructions — `SizeScoreMod-v1.1.1.zip`
+  in the [v1.1.1 release](https://github.com/Nirok85/SizeScoreMod/releases/tag/v1.1.1).
 
 ---
 

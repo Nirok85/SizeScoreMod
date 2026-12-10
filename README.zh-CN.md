@@ -564,10 +564,15 @@ SizeScoreMod/
 
 - 当前版本——**v1.1.1**（v1.1.0：57 项审计 v2 的发现；v1.1.1：双游戏实例隔离 + crash-trail）。
 - 变更历史：[CHANGELOG.md](CHANGELOG.md)。
-- 现成构建（模组 ZIP + 安装器 + 审计报告）：[GitHub Releases](https://github.com/Nirok85/SizeScoreMod/releases)。
-- 从发布版安装：下载 `SizeScoreMod-v1.1.1.zip`，把 `SizeScoreMod` 文件夹解压到
-  `<游戏>\Chameleon\Binaries\Win64\ue4ss\Mods\`，或运行安装包中的 `Install-SizeScoreMod.ps1`
-  （它会自行检查 UE4SS 并部署文件）。
+- 现成构建：[GitHub Releases](https://github.com/Nirok85/SizeScoreMod/releases)。
+- **最小安装包**——来自
+  [v1.1.1-minimal 发布](https://github.com/Nirok85/SizeScoreMod/releases/tag/v1.1.1-minimal)
+  的 `SizeScoreMod-v1.1.1-minimal.zip`：只包含安装所需内容——模组文件、`Install-SizeScoreMod.ps1`、
+  许可证以及三语 `INSTALL.md`，不含审计报告和测试。
+  解压、关闭游戏后运行安装器；或手动把 `Mod\SizeScoreMod` 文件夹复制到
+  `<游戏>\Chameleon\Binaries\Win64\ue4ss\Mods\`。
+- 不含安装器与说明的模组 ZIP——`SizeScoreMod-v1.1.1.zip`，位于
+  [v1.1.1 发布](https://github.com/Nirok85/SizeScoreMod/releases/tag/v1.1.1)。
 
 ---
 
