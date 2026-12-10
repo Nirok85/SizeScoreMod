@@ -138,9 +138,9 @@
     "semantic_hash": ""
   },
   "thunderstore/PUBLISHING.md": {
-    "mtime": 1796903654.682078,
-    "seen": 1796903664.8596795,
-    "ast_hash": "de6ef1d18c6690d82e740c79249d1c5b",
+    "mtime": 1796903770.6948256,
+    "seen": 1796903783.277213,
+    "ast_hash": "15181faa468f661ee1a5b74beea1480c",
     "semantic_hash": ""
   },
   "thunderstore/README.md": {
@@ -159,6 +159,12 @@
     "mtime": 1796903204.2711685,
     "seen": 1796903664.8596594,
     "ast_hash": "4142c5902367f6b4b4ab746204ca2c50",
+    "semantic_hash": ""
+  },
+  "thunderstore/publish.ps1": {
+    "mtime": 1796903735.1727092,
+    "seen": 1796903783.2771926,
+    "ast_hash": "aa32b9bfed930d22dc303541621caf45",
     "semantic_hash": ""
   }
 }
