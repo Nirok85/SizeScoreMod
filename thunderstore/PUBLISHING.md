@@ -3,28 +3,52 @@
 The package is published as **`goodteam/SizeScoreMod`** in the
 [MECCHA CHAMELEON community](https://thunderstore.io/c/meccha-chameleon/p/goodteam/SizeScoreMod/).
 
-## Token: already configured
+## Token: already configured, machine-wide
 
-The service-account token is stored in the **user environment variable
-`THUNDERSTORE_TOKEN`** on this machine, so it does not need to be passed anywhere:
+The service-account token is stored as the **user environment variable
+`THUNDERSTORE_TOKEN`** (user-scope registry, `HKCU\Environment`), so it is not tied to this
+repository and works for every project on this machine:
 
 ```powershell
 # what is configured (already done, do not repeat unless rotating the token)
 [Environment]::SetEnvironmentVariable('THUNDERSTORE_TOKEN', '<service-account token>', 'User')
 ```
 
-`publish.ps1` resolves it from `-Token`, then `$env:THUNDERSTORE_TOKEN`, then the
-user/machine environment (registry), so it works in new shells and from other projects
-too. Anything else that needs the token can read it the same way:
+### `$env:THUNDERSTORE_TOKEN` may be empty — this is expected
+
+Environment variables are inherited from the **parent process**, not re-read from the
+registry. A harness or terminal launched by a parent that predates the variable hands
+every child an empty `$env:THUNDERSTORE_TOKEN`, even though the variable itself is set
+correctly. Measured on this machine:
+
+| Context | `$env:` | registry `User` | works |
+|---|---|---|---|
+| Agent shell in a long-running harness | empty | 40 chars | yes, via registry |
+| Fresh environment block (scheduled task; same as after a reboot) | 40 chars | 40 chars | yes |
+
+So always resolve through the shared helper rather than reading `$env:` directly.
+
+### Shared resolver and publisher (any chat, any project)
+
+| Path | Purpose |
+|---|---|
+| `%USERPROFILE%\.thunderstore\Get-ThunderstoreToken.ps1` | token resolution: `-Token` → process env → user registry → machine registry → `-TokenFile` |
+| `%USERPROFILE%\.thunderstore\Publish-ThunderstorePackage.ps1` | generic package validator + uploader for any community |
+| `%USERPROFILE%\.local\bin\ts-publish.cmd` | PATH shim, also resolves the token (`ts-publish --help` equivalents below) |
+| `%USERPROFILE%\.local\bin\ts-token.cmd` | prints where the token was found (never the token) |
+| `%USERPROFILE%\.thunderstore\README.md` | full write-up: resolution order, API notes, rotation, security |
+
+Anything that needs the token reads it the same way:
 
 ```powershell
-$token = $env:THUNDERSTORE_TOKEN
-if (-not $token) { $token = [Environment]::GetEnvironmentVariable('THUNDERSTORE_TOKEN', 'User') }
+. "$env:USERPROFILE\.thunderstore\Get-ThunderstoreToken.ps1"
+if (-not $ThunderstoreToken) { throw 'no Thunderstore token configured' }
+Invoke-RestMethod -Uri 'https://thunderstore.io/api/experimental/current-user/' `
+    -Headers @{ Authorization = "Bearer $ThunderstoreToken" }
 ```
 
-To rotate the token: create a new service account on Thunderstore, set the variable again,
-and delete the old service account. The token is user-scoped and is never written to this
-repository.
+To rotate: create a new service account, re-set the variable, delete the old account.
+The token is user-scoped and never written to this repository.
 
 ## One-time tool setup
 
