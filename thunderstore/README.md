@@ -13,9 +13,11 @@ size 1.5  ->  x1.5   +45 -> +67, +68
 size 1.7  ->  x1.7   +45 -> +76, +77
 ```
 
-The mod is **host-side only**: the server computes the points, so vanilla clients without the
-mod see correct numbers, popups, colours, sounds and watch trails. It only works in
-**private lobbies** and respects the "no mods" session tag. It also works in single player.
+Install the mod on the **host**. It changes the score passed to the game's normal replication
+and feedback code. The policy allows private lobbies that permit mods and confirmed standalone
+worlds where the game provides them.
+
+In `GameMode=3`, a body left behind when a player switches to hunter or spectator keeps the multiplier for its selected body class.
 
 ## Requirements
 
@@ -23,38 +25,43 @@ mod see correct numbers, popups, colours, sounds and watch trails. It only works
 |---|---|
 | Game | MECCHA CHAMELEON (Steam AppID `4704690`) |
 | Engine | Unreal Engine 5.6 |
-| Mod loader | RE-UE4SS v4.0.0 (`ue4ss\UE4SS.dll`, FileVersion `4.0.0.0`) |
+| Mod loader | [RE-UE4SS v4.0.0](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v4.0.0) (`ue4ss\UE4SS.dll`, fixed FileVersion `4.0.0.0`) |
 | OS | Windows 10/11 x64 |
 | Install target | host only — clients do not need the mod |
 
 ## Installation
 
-### Mod manager (Thunderstore / r2modman)
-
-1. Install this mod — it depends on `Thunderstore-MecchaChameleon_UE4SS`, which provides the
-   UE4SS overlay for this community.
-2. Launch the game through the mod manager and create a **private** lobby.
-
-### Manual installation
+### Manual installation (tested loader path)
 
 1. Install RE-UE4SS v4.0.0 into the game per the
    [upstream guide](https://docs.ue4ss.com/dev/installation-guide.html).
-2. Copy the `mod` folder from this package to
-   `<Game>\Chameleon\Binaries\Win64\ue4ss\Mods\SizeScoreMod\` (the folder must contain
-   `enabled.txt` and `Scripts\`).
-3. Start the game **through Steam** (a direct exe launch breaks EOS login).
+2. With the game closed, copy the **contents** of this package's `mod` folder to
+   `<Game>\Chameleon\Binaries\Win64\ue4ss\Mods\SizeScoreMod\`. The target folder must
+   directly contain `enabled.txt`, `Scripts\` and `bin\`. Keep your existing
+   `Scripts\config.lua` when upgrading manually.
+3. Start the game through Steam and create a private lobby.
+
+### Mod manager compatibility
+
+The current `Thunderstore-MecchaChameleon_UE4SS-1.0.0` dependency installs an experimental
+loader with no fixed FileVersion. The native hook requires `4.0.0.0`, so that dependency
+alone leaves scaling disabled. Use the manual Steam installation above for this release.
 
 ## Verifying that it works
 
 - The badge shows `SizeScore: READY (lobby)` already in the lobby, and
   `SizeScore: ACTIVE (N hiders)` in an active round. **F7** toggles the mod.
-- Without the console, `<Game>\Chameleon\Binaries\Win64\ue4ss\Mods\SizeScoreMod\runtime\status.txt`
-  should contain `allowed=true`, `native_hook=1`, `abi_ok=1`.
+- Without the console, `<Game>\Chameleon\Binaries\Win64\ue4ss\Mods\SizeScoreMod\runtime\i_<token>\status.txt`
+  should contain `allowed=1`, `native_hook=1`, `abi_ok=1` and the process's own `instance_id`.
+  Each game process writes to its own `runtime\i_<token>\` directory, so two concurrently
+  running game instances no longer share or overwrite each other's files. If the native DLL
+  cannot publish its identity, Lua writes diagnostics to the shared `runtime\` directory
+  and reports `single_instance_fallback`. Native scoring stays off.
 
 ## Configuration
 
-User overrides go to `Scripts\config.lua` next to `main.lua` (this file is preserved on
-update). Common keys:
+User overrides go in `Scripts\config.lua` next to `main.lua`. The GitHub PowerShell installer
+preserves an existing `config.lua` on upgrade. Common keys:
 
 ```lua
 return {
@@ -72,15 +79,6 @@ return {
 
 Full reference: <https://github.com/Nirok85/SizeScoreMod#readme>.
 
-## ⚠ About the UE4SS build
-
-The native pre-hook validates the UE4SS ABI and only accepts the official **RE-UE4SS v4.0.0**
-build (`FileVersion 4.0.0.0`). Mod-manager installations may pull an older experimental UE4SS
-snapshot that has no version resource; with it the mod refuses to scale and shows
-`SizeScore: OFF (native_disarmed)` (fail-closed: points are never partially applied). If you
-see that, install official RE-UE4SS v4.0.0 manually so that `ue4ss\UE4SS.dll` reports
-`FileVersion 4.0.0.0`, then restart the game.
-
 ## Troubleshooting
 
 | Badge | Meaning / fix |
@@ -88,10 +86,15 @@ see that, install official RE-UE4SS v4.0.0 manually so that `ue4ss\UE4SS.dll` re
 | `SizeScore: OFF (not_authority)` | you are not the host — the mod is only needed on the host |
 | `SizeScore: OFF (public_lobby_blocked)` | play in a private lobby |
 | `SizeScore: OFF (search_tag_37_no_mods)` / `lobby_no_mods` | the lobby forbids mods |
-| `SizeScore: OFF (native_disarmed)` | unsupported UE4SS build — see the section above |
+| `SizeScore: OFF (native_disarmed)` or an unavailable-hook reason | check `UE4SS.log` for the specific reason, including an unsupported UE4SS build |
 | `SizeScore: OFF (native_config_write_failed)` | run the game with write access to the mod folder |
 | No badge at all | the mod did not load — check `enabled.txt` and `UE4SS.log` |
-| Game crashed | keep `runtime\trail.prev.txt` and `runtime\status.txt` and report them |
+| `lease_expired` in `stats.txt`/`UE4SS.log` | Lua stopped acknowledging the native lease; non-latching — the mod recovers after a fresh config, no restart needed |
+| `SizeScore: OFF (mult_unreadable)` | the native side could not read `multipliers.cfg`; non-latching, the file is rewritten on the next sync |
+| Game crashed | keep `runtime\i_<token>\trail.txt` (newest `i_*` directory) and `runtime\i_<token>\status.txt` and report them |
+
+For a manual uninstall, close the game, back up `Scripts\config.lua`, then remove the
+`SizeScoreMod` folder from `ue4ss\Mods\`. Leave UE4SS installed if other mods use it.
 
 ## Links
 
@@ -101,5 +104,7 @@ see that, install official RE-UE4SS v4.0.0 manually so that `ue4ss\UE4SS.dll` re
   [Chinese](https://github.com/Nirok85/SizeScoreMod/blob/main/README.zh-CN.md)
 - [Changelog](https://github.com/Nirok85/SizeScoreMod/blob/main/CHANGELOG.md)
 - [All releases](https://github.com/Nirok85/SizeScoreMod/releases)
+
+SizeScoreMod uses RE-UE4SS. Its code and tests were developed with AI assistance.
 
 Licensed under MIT. Not affiliated with the MECCHA CHAMELEON developers.

@@ -3,6 +3,11 @@
 
 local M = {}
 
+-- LOW-1 / CROSS-FILE CONTRACT v1.1.2: the single source of truth for the mod
+-- version. main.lua logs it at startup, stamps it into runtime\status.txt and
+-- tests read it from here (keep in sync with thunderstore.toml).
+M.VERSION = "1.1.3"
+
 M.MAX_BASE_POINTS = 1000000
 
 M.DEFAULT_CONFIG = {
@@ -59,18 +64,88 @@ local function clamp(val, lo, hi)
     return val
 end
 
+--- AUDIT-18: locale-invariant decimal formatting for every IPC field.
+--- Lua's string.format("%f") uses the process C locale, so under e.g.
+--- German_Germany.1252 it emits "0,5000" and the native side (which parses
+--- with an invariant C locale) rejects the whole roster row. This helper keeps
+--- the '.' decimal separator regardless of the active locale WITHOUT changing
+--- the global locale (changing it would corrupt the game/engine formatting).
+--- Returns a fixed-point string with `decimals` fractional digits, using '.'
+--- as the decimal separator; non-finite values format as zero.
+function M.format_invariant(value, decimals)
+    local d = tonumber(decimals) or 0
+    d = math.floor(d)
+    if d < 0 then d = 0 end
+    if d > 6 then d = 6 end
+    if not is_finite_number(value) then
+        if d == 0 then return "0" end
+        return "0." .. string.rep("0", d)
+    end
+    local s = string.format("%." .. d .. "f", value)
+    -- Only the decimal separator is locale-dependent for %f; replacing ',' with
+    -- '.' cannot touch sign, digits or exponent characters.
+    if s:find(",", 1, true) then
+        s = s:gsub(",", ".")
+    end
+    return s
+end
+
+--- AUDIT-08: strict parser for the serialized IsPrivate session property.
+--- Accepts only a real boolean or an EXACT supported serialized value.
+--- Anything else (including "untrue", "", "yes", "2", whitespace-padded
+--- strings) returns nil so the caller can fail closed with
+--- privacy_unknown_blocked instead of substring-matching "true".
+M.SUPPORTED_BOOL_TEXT = {
+    ["true"] = true,
+    ["false"] = false,
+    ["1"] = true,
+    ["0"] = false,
+}
+
+function M.parse_private_setting(raw_bool, raw_text)
+    if type(raw_bool) == "boolean" then return raw_bool end
+    if type(raw_text) ~= "string" then return nil end
+    -- No trimming/splitting: only the exact serialized token is accepted.
+    local v = M.SUPPORTED_BOOL_TEXT[raw_text:lower()]
+    if v == nil then return nil end
+    return v
+end
+
 --- Compute deterministic 32-bit FNV-1a checksum over IPC lines (matching native C++).
+--- MED-9 / CROSS-FILE CONTRACT v1.1.2: this normalization is the canonical rule
+--- implemented byte-for-byte identically by the native verifier. For every line:
+---   1. strip one trailing '\r' (CRLF-tolerant);
+---   2. strip trailing spaces/tabs;
+---   3. exclude the line when it is now empty, starts with '#' (comment) or starts
+---      with "checksum=";
+---   4. otherwise hash the remaining bytes with FNV-1a-32 (init 2166136261,
+---      prime 16777619) and then hash one '\n' byte (0x0A).
+--- Comments, blank lines and trailing whitespace are therefore excluded on BOTH
+--- sides of the IPC boundary: a hand-added comment after the signature does not
+--- invalidate it, and a stray trailing space does not change the Lua hash only.
+--- The argument is an ARRAY of already-split line strings (split on '\n'); each
+--- element may still carry a trailing '\r'. Returns the hash as "%08x".
 function M.fnv1a_32_lines(lines)
     local h = 2166136261
     if type(lines) ~= "table" then
         return string.format("%08x", h)
     end
-    for _, line in ipairs(lines) do
-        if type(line) == "string" and line ~= "" then
-            for i = 1, #line do
-                h = ((h ~ string.byte(line, i)) * 16777619) & 0xFFFFFFFF
+    for _, raw in ipairs(lines) do
+        if type(raw) == "string" then
+            local line = raw
+            if line:sub(-1) == "\r" then
+                line = line:sub(1, -2)
             end
-            h = ((h ~ 10) * 16777619) & 0xFFFFFFFF
+            line = line:gsub("[ \t]+$", "")
+            local skip = (line == "")
+                or (line:sub(1, 1) == "#")
+                or (line:sub(1, 9) == "checksum=")
+            if not skip then
+                for i = 1, #line do
+                    h = ((h ~ string.byte(line, i)) * 16777619) & 0xFFFFFFFF
+                end
+                h = ((h ~ 10) * 16777619) & 0xFFFFFFFF
+            end
         end
     end
     return string.format("%08x", h)
@@ -285,6 +360,13 @@ function M.validate_and_normalize_config(raw_cfg, fallback)
     elseif type(raw_cfg.size_overrides) ~= "table" then
         warn(string.format("invalid size_overrides (expected table, got %s); using {}", type(raw_cfg.size_overrides)))
     else
+        -- AUDIT-34: resolve normalized-key collisions DETERMINISTICALLY instead of
+        -- letting pairs() enumeration order pick the winner. Pass 1 validates and
+        -- canonicalizes every entry into a sorted candidate list; pass 2 groups by
+        -- canonical key and rejects ambiguous aliases (two different values for the
+        -- same normalized size) with a diagnostic naming every conflicting original
+        -- key. Duplicate aliases with the SAME value are harmless and merge.
+        local candidates = {}
         for k, v in pairs(raw_cfg.size_overrides) do
             local norm_k = nil
             local reject_reason = nil
@@ -327,12 +409,37 @@ function M.validate_and_normalize_config(raw_cfg, fallback)
                 warn(string.format("ignoring size_overrides key '%s' (%s)", tostring(k), tostring(reject_reason or "invalid")))
             elseif not is_finite_number(v) or v <= 0 or v > 100.0 then
                 warn(string.format("ignoring invalid size_overrides[%s] value '%s'", tostring(k), tostring(v)))
-            elseif clean_ovr[norm_k] ~= nil and clean_ovr[norm_k] ~= v then
-                warn(string.format("size_overrides key '%s' collides with an earlier key after normalization; keeping %s",
-                    tostring(norm_k), tostring(clean_ovr[norm_k])))
             else
-                clean_ovr[norm_k] = v
+                candidates[#candidates + 1] = { norm = norm_k, orig = tostring(k), val = v }
             end
+        end
+
+        table.sort(candidates, function(a, b)
+            if a.norm ~= b.norm then return a.norm < b.norm end
+            return a.orig < b.orig
+        end)
+
+        local idx = 1
+        while idx <= #candidates do
+            local last = idx
+            local first_val = candidates[idx].val
+            local conflict = false
+            while last + 1 <= #candidates and candidates[last + 1].norm == candidates[idx].norm do
+                last = last + 1
+                if candidates[last].val ~= first_val then conflict = true end
+            end
+            if conflict then
+                local originals = {}
+                for x = idx, last do
+                    originals[#originals + 1] = "'" .. candidates[x].orig .. "'"
+                end
+                warn(string.format(
+                    "size_overrides keys %s normalize to the same key '%s' with different values; ignoring all of them (ambiguous alias)",
+                    table.concat(originals, ", "), candidates[idx].norm))
+            else
+                clean_ovr[candidates[idx].norm] = first_val
+            end
+            idx = last + 1
         end
     end
     out.size_overrides = clean_ovr
@@ -489,15 +596,13 @@ function M.evaluate_session_policy(session_info, has_authority, cfg)
             return true, "lan_unverified_allowed"
         end
 
-        -- M3: "no session object" is NOT proof of offline play. The session object
-        -- is momentarily nil while an online lobby is created/joined, so the old
-        -- code could fail open for a couple of lobby-cache ticks.
-        -- Rules (fail-closed by default):
-        --   * numeric net mode: only NM_Standalone (0) counts as offline;
-        --   * net mode unknown (this game does not expose it to Lua): require that
-        --     an online session was NEVER observed in this world AND that "no
-        --     session" was seen on >= 3 consecutive refreshes, so a transient gap
-        --     during lobby creation cannot enable scaling.
+        -- AUDIT-07: "no session object" is NOT proof of offline play. Only a
+        -- POSITIVE NM_Standalone signal (numeric ENetMode 0) satisfies the default
+        -- offline-only policy. This game does not always expose the net mode to
+        -- Lua, so unknown net mode must stay OFF (a listen server can show no
+        -- session and one player before peers/session metadata become visible).
+        -- The explicit trusted-LAN opt-in (allow_lan_without_session) is the only
+        -- way to scale in an unverifiable session.
         local net_mode = session_info.net_mode
         if type(net_mode) == "number" then
             if net_mode ~= 0 then
@@ -506,23 +611,23 @@ function M.evaluate_session_policy(session_info, has_authority, cfg)
                 end
                 return true, "lan_unverified_allowed"
             end
-        else
-            if session_info.saw_session == true then
-                return false, "unverified_multiplayer_session"
+            -- Confirmed NM_Standalone.
+            if cfg.allow_offline_solo == false then
+                return false, "offline_solo_disallowed"
             end
-            local streak = tonumber(session_info.no_session_streak) or 0
-            if streak < 3 then
-                return false, "session_unverified_offline"
-            end
-            if lan_opt_in then
-                return true, "lan_unverified_allowed"
-            end
+            return true, "offline_local_authority"
         end
 
-        if cfg.allow_offline_solo == false then
-            return false, "offline_solo_disallowed"
+        -- Net mode unknown: a session observed earlier in this world means the
+        -- current absence is a transient gap, never offline play.
+        if session_info.saw_session == true then
+            return false, "unverified_multiplayer_session"
         end
-        return true, "offline_local_authority"
+        if lan_opt_in then
+            return true, "lan_unverified_allowed"
+        end
+        -- AUDIT-07: no positive standalone signal and no opt-in -> fail closed.
+        return false, "session_unverified_offline"
     end
 
     if cfg.require_private_lobby ~= false then

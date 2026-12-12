@@ -22,47 +22,143 @@ namespace RC { namespace Unreal {
 }}
 
 // ===========================================================================
-// IPC CONTRACT (config.cfg / multipliers.cfg / stats.txt)
+// IPC CONTRACT v1.1.3 (config.cfg / multipliers.cfg / stats.txt / status files)
 //
-// The runtime directory lives next to the DLL (<mod>\runtime). Files are shared
-// by every process that loads the same installation, so two concurrently
-// running game instances would otherwise clobber each other's acknowledgement
-// state. The contract below is backward compatible:
+// PER-PROCESS RUNTIME DIRECTORY
+//  * Every process that loads this installation gets its own IPC directory:
+//        <mod>\runtime\i_<token>\
+//    where <token> is 8 lowercase hex digits computed once per process from
+//    FNV-1a-32(GetCurrentProcessId(), process creation FILETIME), forced to a
+//    non-zero value. config.cfg, multipliers.cfg, stats.txt, status.txt,
+//    status.stage and every .tmp/.bak/.prev sibling live ONLY in that
+//    directory; no mod IPC file is ever written to a shared location, so two
+//    concurrently running game instances cannot clobber each other's
+//    acknowledgement state.
+//  * IDENTITY CHANNEL (production): Lua cannot receive an arbitrary integer
+//    through package.loadlib (the C return value is the Lua result count), so
+//    the DLL publishes the token to the shared process environment block:
+//        SIZESCORE_INSTANCE_TOKEN = <8 lowercase hex>
+//        SIZESCORE_INSTANCE_DIR   = <absolute ...\runtime\i_<token>>
+//    Lua calls CmdGetInstanceId before os.getenv. The hook and supported UE4SS
+//    share the release CRT, so publishing through the CRT updates the cache
+//    that Lua reads as well as the Win32 environment. With L==nullptr the
+//    command returns the token as a signed int32; with L!=nullptr it returns
+//    0 (zero Lua results).
+//  * stats.txt starts with `instance_id=<token>` (8 lowercase hex) and carries
+//    `version=<mod version>`. BOTH config.cfg and multipliers.cfg MUST carry
+//    `instance_id=<token>`; a missing or mismatched token is the NON-LATCHING
+//    status `foreign_config_instance` and resets the effective enablement (the
+//    hook never scales with a file it cannot prove belongs to this process).
+//  * stats.txt is written atomically through a per-process temp file
+//    (`stats.<pid>.tmp`) inside the instance directory.
+//  * CmdCommitStatus atomically replaces <instance>\status.txt with
+//    <instance>\status.stage (MoveFileExW REPLACE_EXISTING|WRITE_THROUGH, up to
+//    3 attempts); failure reports the NON-LATCHING `status_commit_failed`.
 //
-//  * stats.txt always carries `instance_id=<hex>` (first line). stats.txt is
-//    written atomically through a PER-PROCESS temp file
-//    (`stats.<pid>.tmp`), so two instances can never truncate each other's
-//    in-progress temp file.
-//  * config.cfg / multipliers.cfg MAY carry an optional `instance_id=<hex>`
-//    line. When present and it does not match this process's instance id, the
-//    command is rejected with the NON-LATCHING status `foreign_config_instance`
-//    (the previous, still-valid state is kept; nothing is latched, so a correct
-//    file from this instance is accepted on the next poll). Files without the
-//    line keep working exactly as before (single-instance / legacy layout).
-//  * Lua learns the current instance id from stats.txt and may echo it into
-//    both command files; it MUST then include that line in the file checksum
-//    (the native hash covers every non-`checksum=` line).
+// LEASE (bounded native armed lifetime)
+//  * Every accepted CmdConfigure / CmdSyncMultipliers / CmdWriteStats refreshes
+//    `lease_deadline = now + 6000 ms`.
+//  * The frame handler itself, under the same lock as the scoring writes,
+//    refuses to scale when enabled=1 and now > lease_deadline: non-latching,
+//    enabled=0, lease_expired=1, last_cmd_status=`lease_expired`, one warning
+//    per expiry. A fresh accepted CmdConfigure re-arms the lease;
+//    CmdSyncMultipliers alone never re-arms an expired lease.
+//  * CmdDisable stays terminal: clears enabled+lease and invalidates the
+//    verified parameter snapshot (recovery needs CmdReenable + a fresh
+//    configure AND roster commit), reports status `disabled`, and never
+//    latches the ABI class.
+//
+// CHECKSUM RULE (canonical; size_math.lua implements exactly the same rules):
+//   FNV-1a, 32-bit, offset basis 2166136261. Iterate lines split at '\n'; a
+//   final newline at EOF does not create an extra empty line. For each line:
+//     1. strip ONE trailing '\r';
+//     2. strip trailing spaces and TABs;
+//     3. skip the line when it is now empty, when its first byte is '#', or
+//        when it starts with "checksum=";
+//     4. otherwise FNV-1a hash the remaining bytes, then hash one '\n' (0x0A).
 //
 // STATUS CLASSES (fail-closed, but restart only when the ABI is actually broken):
 //  * ABI class  -> latches restart_required=1 + abi_ok=0: FFrame/layout/object
 //                 invariants, out-param identity, out-param element-width
 //                 verification, GameThread guard, SEH faults. Only a process
 //                 restart clears this latch (g_abi_latched).
-//  * data class -> never latches a restart: the offending frame (or entry) is
-//                 skipped, warn_count/last_warn_status are updated
-//                 (g_data_warn). If data anomalies repeat past
-//                 DATA_WARN_LATCH_LIMIT consecutive frames the hook quarantines
-//                 itself (stops scaling) and reports restart_kind=data; the new
-//                 export CmdReenable clears that data-only latch. CmdReenable
-//                 never clears an ABI latch.
+//  * data class -> never latches a restart and never asks for one: the
+//                 offending frame/entry, or the offending command file, is
+//                 skipped, warn_count/last_warn_status are updated. Frame
+//                 anomalies are counted at most ONCE per frame
+//                 (g_consec_warn); IPC file anomalies have their own counter
+//                 (g_ipc_consec_warn). After DATA_WARN_LATCH_LIMIT consecutive
+//                 anomalous frames (or the same number of consecutive
+//                 anomalous IPC syncs) the hook quarantines itself (stops
+//                 scaling) and reports restart_kind=data; CmdReenable clears
+//                 that data-only latch and never clears an ABI latch.
+//                 Pure diagnostics (offset_override_ignored, mult_empty_roster,
+//                 config_gen_stale, mult_gen_stale, locale_unavailable,
+//                 mult_param_types_pending, mult_duplicate_row) only update
+//                 last_warn_status/warn_count and can never quarantine.
+//  * abi_ok reflects the CURRENT ability to scale, not a historical event: a
+//    successful registration and every successful CmdConfigure set it to 1
+//    (unless the ABI latch is set), while a negative ABI re-check sets it to 0
+//    WITHOUT latching.
+//  * NEGATIVE ABI RE-CHECK (finding 06): when a configure that asks for
+//    enabled=1 cannot re-verify the out-parameter ABI, ONE exclusive lock
+//    invalidates BOTH the scaling permission (enabled=0) and the previously
+//    verified parameter snapshot (param_types_ok=0, arm_pending_roster=1) and
+//    publishes abi_ok=0. The frame handler re-checks that state under the
+//    scoring lock before writing any points. Scaling re-arms only after a
+//    successful ABI re-check (accepted CmdConfigure) AND a current roster
+//    commit (accepted CmdSyncMultipliers).
+//  * CMDREENABLE (finding 10): clears the data-class quarantine, forces
+//    enabled=0, increments the `reenable_count` stats field and reports
+//    restart_required=0 / restart_kind=none / last_cmd_status=`reenabled`.
+//    It never clears an ABI latch.
+//  * New NON-LATCHING statuses (all documented here per contract v1.1.3):
+//    no_instance  - reserved: a command that needs the per-process runtime
+//                   directory ran before that directory could be established;
+//    lease_expired - the armed lifetime elapsed (see LEASE above);
+//    reenabled    - CmdReenable completed (see CMDREENABLE above);
+//    disabled     - CmdDisable cleared the scaling permission + lease (never
+//                   latches the ABI; recovery is CmdReenable + fresh sync);
+//    status_commit_ok / status_commit_failed - CmdCommitStatus replaced (or
+//                   failed to replace) status.txt from status.stage;
+//    mult_unreadable - multipliers.cfg could not be opened/read/parsed; the
+//                   specific parse detail stays in last_warn_status.
+//
+// ROSTER / ROUND (finding 11)
+//  * A changed round_token clears EVERY roster entry and all per-player carry
+//    BEFORE the new roster is applied, even when the new roster has zero rows
+//    (acknowledged with roster_rows=0).
+//  * An unreadable/malformed multipliers.cfg never advances the round token and
+//    never clears state; it reports the data-class status `mult_unreadable`.
+//
+// STATS FIELDS (additive): instance_id=<token> (first line), version=,
+// hunter_fn=<hex>, reenable_count=<n>, match_epoch=<n> (incremented whenever
+// the hooked frame's ctx UObject pointer changes; target_matches keeps its
+// existing lifetime semantics), lease_expired=<0|1>, roster_rows= and the
+// existing generation/status fields.
 //  * registration failures (missing export/version/SEH in registration) are
 //    NOT latches: CmdEnsureHook can be retried after the loader situation
 //    changes.
 //
-// The toolset/CRT is part of the ABI: stats.txt reports `toolset=` built from
-// the compiler predefines (_MSC_VER + _ITERATOR_DEBUG_LEVEL). A UE4SS.dll that
-// was built with a different toolset/STL without bumping its file version would
-// otherwise be silently accepted.
+// OUT-PARAMETER OFFSETS: the only accepted source of FProperty::Offset_Internal
+// values is the UE4SS FnGetOffsetInternal export, resolved in CmdConfigure for
+// BOTH properties whenever their pointers are known. `ps_offset=`/`pts_offset=`
+// are still accepted by the parser for BACKWARD COMPATIBILITY, but their values
+// are never committed into g_config and never used to form pointers; they only
+// produce the non-latching diagnostic `offset_override_ignored`. When the
+// resolver is unavailable the Locals fallback stays disabled and a frame
+// without usable OutParms is skipped as data class (`missing_outparms`), not
+// latched as an ABI fault.
+//
+// TOOLSET/CRT: stats.txt reports `toolset=` built from the compiler predefines
+// (_MSC_VER + _ITERATOR_DEBUG_LEVEL). The plugin passes std::function across the
+// UE4SS.dll boundary, so a UE4SS.dll that imports a DEBUG CRT (msvcp140d /
+// vcruntime140d / ucrtbased) is guaranteed to be ABI-incompatible with this /MD
+// release build; CmdEnsureHook refuses to register with
+// `unsupported_ue4ss_toolset` in that case. Anything finer (for example the
+// exact STL version of a release-CRT UE4SS build) cannot be proven from inside
+// the plugin, so `toolset=` remains diagnostic for those builds rather than a
+// proof of compatibility.
 // ===========================================================================
 
 #ifndef SIZESCORE_SOURCE_SHA256
@@ -79,6 +175,17 @@ namespace RC { namespace Unreal {
 #ifndef SIZESCORE_BUILD_STAMP
 #define SIZESCORE_BUILD_STAMP "hash-based"
 #endif
+// Mod version (LOW-1): the single source of truth is the
+// -DSIZESCORE_MOD_VERSION=... define in native/build.bat. The fallback keeps
+// ad-hoc / test builds honest instead of pretending to be a release.
+#ifndef SIZESCORE_MOD_VERSION
+#define SIZESCORE_MOD_VERSION "unknown"
+#endif
+static const char kModVersion[] = SIZESCORE_MOD_VERSION;
+// Embedded marker so the shipped DLL can be scanned for its version without
+// executing it; the volatile sink prevents the linker from dropping the marker.
+static const char kModVersionMarker[] = "SIZESCORE_MOD_VERSION=" SIZESCORE_MOD_VERSION;
+static const char* volatile g_mod_version_marker_keepalive = kModVersionMarker;
 
 // Localized formatting/parsing (LC_NUMERIC) can be broken by a host process
 // calling setlocale() with a comma decimal separator (L2). Everything that
@@ -139,10 +246,14 @@ struct RuntimeConfig {
 };
 
 // ---------------------------------------------------------------------------
-// UE 5.6 FFrame slot offsets (verified live and re-derived from
-// CoreUObject/Public/UObject/Stack.h for 5.6). Named constants instead of magic
-// indices; values are validated at runtime (q[OFF_NODE] == target UFunction and
-// q[OFF_OBJECT] == Context) and any mismatch fails closed before mutation.
+// UE 5.6 FFrame slot offsets. The constants below are hand-maintained from
+// CoreUObject/Public/UObject/Stack.h for UE 5.6 and are validated at runtime
+// (q[OFF_NODE] == target UFunction and q[OFF_OBJECT] == Context) before any
+// mutation. The static_asserts further down only prove that the named slot
+// constants agree with FFrameLayoutMirror, i.e. internal consistency of this
+// file (NIT-3); they cannot prove that the mirror matches the real engine.
+// What actually validates the live UE 5.6 layout at runtime is the frame
+// identity check plus the out-parameter property/element-width verification.
 // ---------------------------------------------------------------------------
 static_assert(sizeof(void*) == 8, "SizeScoreHook requires a 64-bit build");
 static_assert(sizeof(FScriptArray) == 16, "UE 5.6 FScriptArray is Data + Num + Max (16 bytes)");
@@ -168,9 +279,11 @@ static_assert(FFRAME_MIN_BYTES == FFRAME_OFF_OUTPARMS_BYTES + (int)sizeof(void*)
 static_assert(FFRAME_OFF_LOCALS_BYTES == FFRAME_OFF_CODE_BYTES + (int)sizeof(void*),
               "FFrame Locals immediately follows Code");
 
-// Mirror of the UE 5.6 FFrame layout (CoreUObject/Public/UObject/Stack.h). Every
-// slot index above is asserted against this mirror so a header revision or an
-// accidental constant edit breaks the build instead of the game.
+// Mirror of the UE 5.6 FFrame layout (CoreUObject/Public/UObject/Stack.h), kept
+// in this file as a drift alarm. The static_asserts below pin the mirror's field
+// order/size and tie the named slot constants to it. They prove that this file
+// is self-consistent (NIT-3), NOT that the mirror matches the engine - only the
+// runtime identity checks can establish that.
 struct FOutputDeviceLayoutMirror {
     void* vtable;            // 0x00
     uint32_t flags;          // 0x08 bSuppressEventTag + bAutoEmitLineTerminator
@@ -366,10 +479,19 @@ static_assert(offsetof(FArrayPropertyLayoutMirrorEditor, inner) == FPROP_OFF_ARR
 // or garbage as huge point integers).
 static const int32_t MAX_BASE_POINTS = 1000000;
 static const int MAX_OUTPARM_NODES   = 32;
+// LOW-12: "more elements than we are willing to touch in one frame" is NOT the
+// same as "the array header is corrupt". MAX_ARRAY_ELEMENTS bounds what we
+// process (a larger, otherwise consistent frame is skipped without
+// quarantining); MAX_ARRAY_CAPACITY is the absurd-value threshold above which
+// the header itself is treated as corrupt data (may quarantine).
 static const int32_t MAX_ARRAY_ELEMENTS = 1024;
+static const int32_t MAX_ARRAY_CAPACITY = 1 << 20;
 static const int MAX_PLAYER_ENTRIES  = 128;
 static const double MAX_IPC_SIZE     = 1e7; // M14: sane upper bound for multipliers.cfg size
-static const int32_t DATA_WARN_LATCH_LIMIT = 32; // consecutive data anomalies before quarantine
+// LOW-11: frame anomalies and IPC-file anomalies are counted independently, at
+// most once per frame / once per sync, each with its own latch limit.
+static const int32_t DATA_WARN_LATCH_LIMIT = 32;     // consecutive anomalous frames
+static const int32_t DATA_WARN_IPC_LATCH_LIMIT = 32; // consecutive anomalous IPC syncs
 static const size_t MAX_IPC_FILE_BYTES = 256 * 1024;
 static const size_t MAX_IPC_LINE_BYTES = 512;
 
@@ -406,6 +528,9 @@ typedef bool (*FnIsInGameThread)();
 typedef void* (*FnFNameCtor)(uint64_t* out_fname, const wchar_t* name, int find_type, void* unused);
 typedef void* (*FnFindProperty)(void* ustruct_ptr, uint64_t fname_val);
 typedef const int32_t& (*FnGetOffsetInternal)(const void* fprop_ptr);
+// Test-facing value form of the offset resolver: returns FProperty::Offset_Internal
+// for the given property address (no reference ABI to mimic in the harness).
+typedef int32_t (*FnGetOffsetValue)(uint64_t prop_addr);
 
 // Toolset/CRT identity (L1): part of the ABI contract with UE4SS.dll.
 #define SIZESCORE_STRINGIFY_IMPL(x) #x
@@ -437,14 +562,47 @@ static volatile LONG g_target_skips = 0;
 static bool g_abi_latched = false; // ABI-class latch: only a process restart clears it
 static bool g_data_warn = false;   // data-class quarantine latch: CmdReenable clears it
 static int64_t g_warn_count = 0;
-static int32_t g_consec_warn = 0;
+static int32_t g_consec_warn = 0;      // consecutive anomalous FRAMES (counted once per frame)
+static int32_t g_ipc_consec_warn = 0;  // consecutive anomalous IPC syncs (separate counter)
 static char g_abi_status[64] = "not_initialized";
 static char g_last_cmd_status[64] = "not_initialized";
+static volatile LONG g_last_status_commit = 0;
 static char g_last_warn_status[64] = "none";
 static char g_ue4ss_version[64] = "unknown";
-static uint64_t g_instance_id = 0;
+// v1.1.3 per-process instance identity. The token is 8 lowercase hex digits
+// derived from FNV-1a-32(GetCurrentProcessId(), process creation FILETIME) and
+// is identical for every DLL/plugin loaded into the same process. All mod IPC
+// files live in <mod_root>\runtime\i_<token>.
+static char g_instance_token[9] = {0};
+static uint32_t g_instance_token_value = 0;
+static wchar_t g_instance_dir[MAX_PATH] = {0};
+// Once-flag for publishing the token to this process's environment block (the
+// production Lua -> native identity channel; see the IPC CONTRACT header).
+static volatile LONG g_instance_token_published = 0;
 static int32_t g_param_size_ps = -1;
 static int32_t g_param_size_pts = -1;
+
+// Bounded armed lifetime (lease): refreshed by every accepted configure / sync /
+// stats write, enforced by the frame handler under the scoring lock.
+static uint64_t g_lease_deadline_ms = 0;
+static bool g_lease_expired = false;
+static bool g_lease_warned = false;
+// Set by a negative ABI re-check: scaling must not re-arm until a successful
+// configure AND a current roster commit (finding 06).
+static bool g_arm_pending_roster = false;
+// stats counters (findings 10 and 37).
+static int64_t g_reenable_count = 0;
+static int64_t g_match_epoch = 0;
+static volatile LONG64 g_last_match_ctx = 0;
+
+// MED-14: a player present in the frame but absent from the multiplier roster is
+// otherwise invisible ("hook works but gives no points"); make it countable.
+static int64_t g_entry_misses = 0;
+static char g_last_miss_status[64] = "none";
+// Contract field roster_rows: number of ps= rows in the last processed
+// multipliers.cfg (0 for an accepted-but-ignored empty roster, while the
+// previous table is kept).
+static uint64_t g_roster_rows = 0;
 
 // Skip reason codes are recorded lock-free (skip paths run for every unrelated
 // Blueprint call, so they must not take the SRW lock); they are mapped to a
@@ -473,6 +631,27 @@ static RecentEvent g_recent[16];
 static int g_recent_head = 0;
 static int g_recent_count = 0;
 
+// MED-11: the scaling loop is the only place that validates PlayerState
+// pointers. The hook never dereferences them (they are lookup keys only), so a
+// positive VirtualQuery result may be reused for the frame immediately after it
+// was obtained. This removes one VirtualQuery per record per frame from under
+// the exclusive lock while staying correct for an address reused by the game.
+struct PsAddrProbe {
+    uint64_t addr;
+    int64_t frame_seq;
+    uint8_t readable;
+};
+static const int PS_ADDR_CACHE_SIZE = 32;
+static PsAddrProbe g_ps_addr_cache[PS_ADDR_CACHE_SIZE];
+static int g_ps_addr_cache_next = 0;
+static int64_t g_frame_seq = 0;
+
+// Test-only injection point for FnGetOffsetInternal (see SIZESCORE_TEST_EXPORTS).
+// Production code always resolves the real UE4SS export; the indirection exists
+// so the included-source harness can prove the Locals fallback both with and
+// without a resolver in a process that has no UE4SS.dll loaded.
+static FnGetOffsetValue g_test_offset_resolver = nullptr;
+
 // ---------------------------------------------------------------------------
 // Cached "C" numeric locale (L2): a host process setlocale() with a comma
 // decimal separator must not break multiplier parsing or stats formatting.
@@ -495,13 +674,19 @@ static _locale_t c_locale() {
 
 // Length-checked, locale-independent formatting. _TRUNCATE never invokes the
 // invalid-parameter handler, so an oversized value can no longer kill the
-// hosting game process (M14); the buffer is always NUL terminated.
+// hosting game process (M14); the buffer is always NUL terminated. LOW-13: when
+// the cached "C" locale could not be created, fall back to the non-_l variant
+// instead of passing NULL into the CRT (which is a process-terminating invalid
+// parameter in release builds).
 static int fmt_line(char* out, size_t cap, const char* format, ...) {
     if (!out || cap == 0 || !format) return -1;
     out[0] = '\0';
+    _locale_t loc = c_locale();
     va_list args;
     va_start(args, format);
-    int written = _vsnprintf_s_l(out, cap, _TRUNCATE, format, c_locale(), args);
+    int written = loc
+        ? _vsnprintf_s_l(out, cap, _TRUNCATE, format, loc, args)
+        : _vsnprintf_s(out, cap, _TRUNCATE, format, args);
     va_end(args);
     if (written < 0) {
         out[cap - 1] = '\0';
@@ -565,15 +750,112 @@ static bool is_valid_mem(const void* ptr, size_t bytes, bool need_write) {
     return true;
 }
 
-static void init_instance_id_locked() {
-    if (g_instance_id == 0) {
-        LARGE_INTEGER qpc;
-        qpc.QuadPart = 0;
-        QueryPerformanceCounter(&qpc);
-        uint64_t pid = (uint64_t)GetCurrentProcessId();
-        g_instance_id = (pid << 32) ^ ((uint64_t)qpc.QuadPart & 0xFFFFFFFFULL);
-        if (g_instance_id == 0) g_instance_id = 1;
+// ---------------------------------------------------------------------------
+// v1.1.3 per-process instance identity. The token is an 8-lowercase-hex FNV-1a
+// hash of GetCurrentProcessId() and the process creation FILETIME, forced
+// non-zero. It is stable for the process lifetime and identical for every
+// plugin copy loaded into the same process (which must share the command ABI).
+// All mod IPC files live in <mod_root>\runtime\i_<token>.
+// ---------------------------------------------------------------------------
+static uint32_t fnv1a_32_bytes(uint32_t h, const void* data, size_t len);
+
+static void recompute_instance_dir_locked() {
+    g_instance_dir[0] = L'\0';
+    if (g_mod_root[0] != L'\0' && g_instance_token[0] != '\0') {
+        fmt_path(g_instance_dir, MAX_PATH, L"%ls\\runtime\\i_%hs", g_mod_root, g_instance_token);
     }
+}
+
+static void init_instance_token_locked() {
+    if (g_instance_token[0] != '\0') return;
+    uint32_t tok = 2166136261u;
+    const DWORD pid = GetCurrentProcessId();
+    tok = fnv1a_32_bytes(tok, &pid, sizeof(pid));
+    FILETIME created = {0, 0};
+    FILETIME exited = {0, 0};
+    FILETIME kernel = {0, 0};
+    FILETIME user = {0, 0};
+    if (GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user) &&
+        (created.dwLowDateTime != 0 || created.dwHighDateTime != 0)) {
+        tok = fnv1a_32_bytes(tok, &created, sizeof(created));
+    }
+    if (tok == 0) tok = 1;
+    g_instance_token_value = tok;
+    if (fmt_line(g_instance_token, sizeof(g_instance_token), "%08x", (unsigned)tok) < 0) {
+        g_instance_token[0] = '\0';
+        g_instance_token_value = 0;
+        return;
+    }
+    recompute_instance_dir_locked();
+}
+
+// ---------------------------------------------------------------------------
+// Out-parameter offset resolution (MED-7 / MED-8).
+//
+// FProperty::Offset_Internal is read exclusively through the UE4SS export; the
+// config file's ps_offset=/pts_offset= keys are accepted for compatibility but
+// are never used here (and never committed to g_config). The test harness can
+// inject a resolver through CmdTestSetOffsetResolver instead of loading a real
+// UE4SS.dll.
+// ---------------------------------------------------------------------------
+static FnGetOffsetInternal get_offset_internal_export() {
+    HMODULE ue4ss = GetModuleHandleA("UE4SS.dll");
+    if (!ue4ss) return nullptr;
+    return (FnGetOffsetInternal)GetProcAddress(ue4ss, kGetOffsetInternalExport);
+}
+
+// Reads Offset_Internal for one FProperty. Returns false when the resolver is
+// unavailable, the property address is not readable, or the value is outside
+// the window we are willing to form Locals pointers with.
+static bool read_property_offset_seh(uint64_t prop_addr, int32_t* out_offset) {
+    if (!out_offset) return false;
+    *out_offset = -1;
+    if (!prop_addr || !is_canonical_ptr((const void*)(uintptr_t)prop_addr)) return false;
+
+    if (g_test_offset_resolver) {
+        __try {
+            const int32_t value = g_test_offset_resolver(prop_addr);
+            if (value < 0 || value > 4096) return false;
+            *out_offset = value;
+            return true;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            return false;
+        }
+    }
+
+    FnGetOffsetInternal get_offset = get_offset_internal_export();
+    if (!get_offset) return false;
+    __try {
+        if (!is_valid_mem((const void*)(uintptr_t)prop_addr, 0x48, false)) return false;
+        const int32_t value = get_offset((const void*)(uintptr_t)prop_addr);
+        if (value < 0 || value > 4096) return false;
+        *out_offset = value;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Resolves BOTH offsets from the property pointers; this is the only place the
+// committed g_config offsets may originate from. Unavailable resolver => false
+// with both offsets left at -1 (Locals fallback disabled, no crash, no latch).
+static bool resolve_offsets_from_ue4ss_seh(
+    uint64_t ps_prop,
+    uint64_t pts_prop,
+    int32_t* out_ps_offset,
+    int32_t* out_pts_offset
+) {
+    if (out_ps_offset) *out_ps_offset = -1;
+    if (out_pts_offset) *out_pts_offset = -1;
+    if (!ps_prop || !pts_prop || ps_prop == pts_prop) return false;
+    int32_t ps_offset = -1;
+    int32_t pts_offset = -1;
+    const bool ps_ok = read_property_offset_seh(ps_prop, &ps_offset);
+    const bool pts_ok = read_property_offset_seh(pts_prop, &pts_offset);
+    if (!ps_ok || !pts_ok || ps_offset == pts_offset) return false;
+    if (out_ps_offset) *out_ps_offset = ps_offset;
+    if (out_pts_offset) *out_pts_offset = pts_offset;
+    return true;
 }
 
 // ABI-class failure: latch restart_required, keep abi_ok=0 and stop scaling.
@@ -605,7 +887,9 @@ static void set_last_cmd_status(const char* status) {
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-// Data-class anomaly bookkeeping; call with g_lock held exclusive.
+// Data-class anomaly bookkeeping; call with g_lock held exclusive. LOW-11: the
+// caller counts at most ONE warning per frame, so N bad entries in one frame no
+// longer quarantine the hook almost instantly.
 static void record_data_warn_locked(const char* status) {
     g_warn_count += 1;
     if (g_consec_warn < INT32_MAX) g_consec_warn += 1;
@@ -624,12 +908,99 @@ static void record_data_warn(const char* status) {
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-// Runtime paths. Failure (path does not fit) is reported, never fatal: the DLL
-// refuses to operate and stats.txt carries status `path_too_long` (M14).
+// IPC-file data anomalies: counted once per sync with their OWN consecutive
+// counter/limit (LOW-11), so 32 clamped multipliers no longer mimic frame
+// anomalies (and vice versa).
+static void record_ipc_warn_locked(const char* status) {
+    g_warn_count += 1;
+    if (g_ipc_consec_warn < INT32_MAX) g_ipc_consec_warn += 1;
+    strncpy_s(g_last_warn_status, sizeof(g_last_warn_status), status ? status : "ipc_anomaly", _TRUNCATE);
+    if (g_ipc_consec_warn >= DATA_WARN_IPC_LATCH_LIMIT && !g_data_warn) {
+        g_data_warn = true;
+        g_config.enabled = false;
+    }
+}
+
+static void reset_ipc_warn_locked() {
+    g_ipc_consec_warn = 0;
+}
+
+// Pure data-class diagnostics (offset_override_ignored, mult_empty_roster,
+// config_gen_stale, mult_gen_stale, locale_unavailable, mult_param_types_pending,
+// mult_duplicate_row): they are visible in warn_count/last_warn_status and are
+// covered by the data-class contract, but they can never quarantine scaling.
+static void record_data_diag_locked(const char* status) {
+    g_warn_count += 1;
+    strncpy_s(g_last_warn_status, sizeof(g_last_warn_status), status ? status : "data_diagnostic", _TRUNCATE);
+}
+
+static void record_data_diag(const char* status) {
+    AcquireSRWLockExclusive(&g_lock);
+    record_data_diag_locked(status);
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+// ---------------------------------------------------------------------------
+// Lease (bounded armed lifetime, contract v1.1.3) and re-arm bookkeeping.
+// ---------------------------------------------------------------------------
+static const uint64_t LEASE_DURATION_MS = 6000;
+
+// Call with g_lock held exclusive. Extends the armed lifetime but never clears
+// lease_expired: only a fresh accepted CmdConfigure re-arms an expired lease.
+static void refresh_lease_locked() {
+    const ULONGLONG now = GetTickCount64();
+    g_lease_deadline_ms = (uint64_t)now + LEASE_DURATION_MS;
+}
+
+// Call with g_lock held exclusive when an enabled frame notices the deadline
+// passed. Non-latching: stops scaling, records the status once per expiry.
+static void expire_lease_locked() {
+    g_config.enabled = false;
+    g_lease_expired = true;
+    strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "lease_expired", _TRUNCATE);
+    if (!g_lease_warned) {
+        g_lease_warned = true;
+        record_data_diag_locked("lease_expired");
+    }
+}
+
+// Call with g_lock held exclusive. A negative ABI re-check invalidates BOTH the
+// scaling permission and the previously verified parameter snapshot in ONE
+// critical section (finding 06); arm_pending_roster keeps the hook disarmed
+// until a successful configure AND a current roster commit have happened.
+static void invalidate_abi_recheck_locked(const char* status) {
+    strncpy_s(g_abi_status, sizeof(g_abi_status), status ? status : "abi_recheck_failed", _TRUNCATE);
+    g_config.enabled = false;
+    g_config.param_types_ok = false;
+    g_arm_pending_roster = true;
+    InterlockedExchange(&g_abi_ok, 0);
+}
+
+// Call with g_lock held exclusive. Records the target frame's ctx UObject pointer
+// and bumps match_epoch whenever it changes (finding 37).
+static void note_match_context_locked(uint64_t object_addr) {
+    if (g_last_match_ctx != (LONG64)object_addr) {
+        g_last_match_ctx = (LONG64)object_addr;
+        g_match_epoch += 1;
+    }
+}
+
+// Lock-free fast path: only take the exclusive lock when the context changed.
+static void note_match_context(uint64_t object_addr) {
+    if (g_last_match_ctx == (LONG64)object_addr) return;
+    AcquireSRWLockExclusive(&g_lock);
+    note_match_context_locked(object_addr);
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+// Runtime paths. Every mod IPC file lives in the per-process instance
+// directory (<mod_root>\runtime\i_<token>). Failure (path does not fit) is
+// reported, never fatal: the DLL refuses to operate and stats.txt carries
+// status `path_too_long` (M14).
 static bool make_runtime_path(wchar_t* out, size_t cap, const wchar_t* filename) {
     if (!out || cap == 0 || !g_path_ok) return false;
-    if (g_mod_root[0] == L'\0') return false;
-    return fmt_path(out, cap, L"%ls\\runtime\\%ls", g_mod_root, filename ? filename : L"");
+    if (g_mod_root[0] == L'\0' || g_instance_dir[0] == L'\0') return false;
+    return fmt_path(out, cap, L"%ls\\%ls", g_instance_dir, filename ? filename : L"");
 }
 
 // Per-process temp file for the atomic stats.txt replace (M9a): two instances
@@ -649,11 +1020,35 @@ static bool require_runtime_path(wchar_t* out, size_t cap, const wchar_t* filena
 }
 
 static void ensure_runtime_dir() {
+    if (!g_path_ok || g_mod_root[0] == L'\0' || g_instance_dir[0] == L'\0') return;
     wchar_t rt[MAX_PATH] = {0};
-    if (!make_runtime_path(rt, MAX_PATH, L"")) return;
-    size_t n = wcslen(rt);
-    if (n > 0 && rt[n - 1] == L'\\') rt[n - 1] = L'\0';
-    if (rt[0] != L'\0') CreateDirectoryW(rt, nullptr);
+    if (fmt_path(rt, MAX_PATH, L"%ls\\runtime", g_mod_root)) {
+        CreateDirectoryW(rt, nullptr);
+    }
+    CreateDirectoryW(g_instance_dir, nullptr);
+}
+
+// Publish the per-process identity to this process's environment block. Lua
+// cannot receive an arbitrary integer through package.loadlib (the return value
+// is the Lua result count), so the production identity channel is:
+//     SIZESCORE_INSTANCE_TOKEN = <8 lowercase hex>
+//     SIZESCORE_INSTANCE_DIR   = <absolute ...\runtime\i_<token>>
+// The game may have already initialized the CRT getenv cache before the hook
+// loads. Publish through that CRT outside the loader lock so Lua sees the same
+// values. Each process has its own environment and CRT cache.
+static void ensure_instance_token_published() {
+    if (InterlockedCompareExchange(&g_instance_token_published, 0, 0) != 0) return;
+    if (!g_path_ok) return;
+    AcquireSRWLockExclusive(&g_lock);
+    init_instance_token_locked();
+    if (g_instance_token[0] != '\0' &&
+        _putenv_s("SIZESCORE_INSTANCE_TOKEN", g_instance_token) == 0) {
+        if (g_instance_dir[0] != L'\0') {
+            _wputenv_s(L"SIZESCORE_INSTANCE_DIR", g_instance_dir);
+        }
+        InterlockedExchange(&g_instance_token_published, 1);
+    }
+    ReleaseSRWLockExclusive(&g_lock);
 }
 
 static void trim_crlf(char* s) {
@@ -705,6 +1100,10 @@ static bool next_ipc_line(IpcLineCursor* cursor, const char** out_line, size_t* 
 static bool has_control_bytes(const char* data, size_t len) {
     for (size_t i = 0; i < len; i++) {
         unsigned char b = (unsigned char)data[i];
+        // LOW-10: TAB (0x09) is legal whitespace in a hand-edited IPC file and is
+        // trimmed like a space; only the other C0 controls (and DEL) reject the
+        // file. This also makes trim_crlf's TAB branches reachable.
+        if (b == 0x09) continue;
         if (b < 0x20 || b == 0x7F) return true;
     }
     return false;
@@ -795,14 +1194,18 @@ static bool parse_i32_dec_strict(const char* s, int32_t* out) {
     return true;
 }
 
-// Locale-independent float parsing (L2).
+// Locale-independent float parsing (L2). LOW-13: never hand NULL to a *_l CRT
+// function (that is a process-terminating invalid parameter in release); the
+// callers report `locale_unavailable` and reject the command in that case.
 static bool parse_double_strict(const char* s, double* out) {
     if (!s || !out) return false;
     while (*s == ' ' || *s == '\t') s++;
     if (*s == '\0') return false;
+    _locale_t loc = c_locale();
+    if (!loc) return false;
     errno = 0;
     char* end = nullptr;
-    double v = _strtod_l(s, &end, c_locale());
+    double v = _strtod_l(s, &end, loc);
     if (errno == ERANGE || !end || *end != '\0' || !isfinite(v)) return false;
     *out = v;
     return true;
@@ -918,6 +1321,15 @@ enum FrameExtractStatus {
     // Data-class (skipped, warn_count/last_warn_status only, no latch):
     FRAME_STATUS_ERR_ARRAY_BOUNDS = -4,
     FRAME_STATUS_ERR_ARRAY_DATA = -5,
+    // MED-12 / MED-7: "we ran out of nodes while scanning", "duplicate out-param
+    // node", and "no usable OutParms (and no usable Locals fallback)" say that
+    // THIS FRAME cannot be processed, not that the ABI is broken.
+    FRAME_STATUS_ERR_OUTPARM_SCAN_LIMIT = -12,
+    FRAME_STATUS_ERR_DUPLICATE_OUTPARM = -13,
+    FRAME_STATUS_ERR_OUTPARM_UNAVAILABLE = -14,
+    // LOW-12: consistent but larger-than-supported arrays; skipped WITHOUT
+    // being counted toward the quarantine latch.
+    FRAME_STATUS_ERR_ARRAY_TOO_LARGE = -15,
     // Per-entry sanitization codes (not returned from process_frame_core; kept
     // for diagnostics and tests that call the extractor directly).
     FRAME_STATUS_ERR_BAD_PS_PTR = -6,
@@ -928,6 +1340,10 @@ static bool is_data_class_status(int status) {
     switch (status) {
     case FRAME_STATUS_ERR_ARRAY_BOUNDS:
     case FRAME_STATUS_ERR_ARRAY_DATA:
+    case FRAME_STATUS_ERR_OUTPARM_SCAN_LIMIT:
+    case FRAME_STATUS_ERR_DUPLICATE_OUTPARM:
+    case FRAME_STATUS_ERR_OUTPARM_UNAVAILABLE:
+    case FRAME_STATUS_ERR_ARRAY_TOO_LARGE:
         return true;
     default:
         return false;
@@ -943,16 +1359,34 @@ static const char* skip_code_to_name(LONG code) {
     }
 }
 
+// Bounded, consistent frame snapshot (finding 24): every FFrame field and every
+// array Data/Num value used by the scoring loop is read exactly ONCE inside the
+// SEH-protected validation below. The mutation loop never re-reads the FFrame or
+// the FScriptArray headers, so a header that changes/disappears between
+// validation and scoring can only make the scoring pass fault (caught by its own
+// SEH boundary) - never silently write through a stale length.
+struct FrameSnapshot {
+    int32_t count;              // validated element count (0 => OK_EMPTY)
+    const uint64_t* ps_data;    // validated readable: count * sizeof(uint64_t)
+    int32_t* pts_data;          // validated readable+writable: count * sizeof(int32_t)
+    uint64_t object;            // FFrame::Object snapshot (target ctx UObject)
+    int32_t outparam_mode;      // 1 = OutParms, 2 = verified Locals fallback
+};
+
 // Structural extraction/validation only. Per-entry data sanitization happens in
 // the mutation loop, so one bad entry can no longer abort the whole frame.
 static int extract_and_validate_frame_seh(
     void* ctx,
     uint64_t* q,
     const RuntimeConfig& cfg,
-    FScriptArray** out_ps_arr,
-    FScriptArray** out_pts_arr,
+    FrameSnapshot* out_snap,
     const char** out_err_msg
 ) {
+    out_snap->count = 0;
+    out_snap->ps_data = nullptr;
+    out_snap->pts_data = nullptr;
+    out_snap->object = 0;
+    out_snap->outparam_mode = 0;
     __try {
         if (!is_valid_mem(q, FFRAME_MIN_BYTES, false)) {
             *out_err_msg = "fframe_unreadable";
@@ -965,6 +1399,7 @@ static int extract_and_validate_frame_seh(
             *out_err_msg = "fframe_object_mismatch";
             return FRAME_STATUS_ERR_OBJECT_MISMATCH;
         }
+        out_snap->object = q[FFRAME_OFF_OBJECT];
         if (!cfg.ps_prop || !cfg.pts_prop || cfg.ps_prop == cfg.pts_prop) {
             *out_err_msg = "missing_prop_identity";
             return FRAME_STATUS_ERR_MISSING_PROP_ID;
@@ -981,49 +1416,85 @@ static int extract_and_validate_frame_seh(
 
         FScriptArray* ps_arr = nullptr;
         FScriptArray* pts_arr = nullptr;
+        int mode = 0;
 
         if (out) {
+            bool scan_limit = false;
             int idx = 0;
-            for (FOutParmRec* cur = out; cur && idx < MAX_OUTPARM_NODES; cur = cur->Next, idx++) {
+            for (FOutParmRec* cur = out; cur; cur = cur->Next, idx++) {
+                if (idx >= MAX_OUTPARM_NODES) {
+                    // MED-12: we ran out of our scanning allowance (the target
+                    // function simply has more out-params than we inspect, or
+                    // the two we need sit further down the chain). That is a
+                    // data-class skip, not an ABI failure.
+                    scan_limit = true;
+                    break;
+                }
                 if (!is_valid_mem(cur, sizeof(FOutParmRec), false)) {
+                    if (idx == 0) {
+                        // MED-7 contract: the OutParms pointer itself does not
+                        // lead to readable memory. Treat it as "this frame has
+                        // no usable OutParms" and skip the frame as data class;
+                        // the previous frame may have been perfectly fine.
+                        *out_err_msg = "outparms_unreadable";
+                        return FRAME_STATUS_ERR_OUTPARM_UNAVAILABLE;
+                    }
+                    // A corrupt link deeper inside an otherwise readable chain
+                    // means the FOutParmRec layout itself is wrong: ABI latch.
                     *out_err_msg = "outparms_unreadable";
                     return FRAME_STATUS_ERR_OUTPARMS_MEM;
                 }
                 if (!cur->PropAddr || !is_valid_mem(cur->PropAddr, sizeof(FScriptArray), false)) continue;
                 if ((uint64_t)cur->Property == cfg.ps_prop) {
                     if (ps_arr) {
+                        // NIT-10b / MED-12: a duplicate node is a data anomaly.
                         *out_err_msg = "duplicate_ps_outparm";
-                        return FRAME_STATUS_ERR_OUTPARMS_MEM;
+                        return FRAME_STATUS_ERR_DUPLICATE_OUTPARM;
                     }
                     ps_arr = (FScriptArray*)cur->PropAddr;
                 } else if ((uint64_t)cur->Property == cfg.pts_prop) {
                     if (pts_arr) {
                         *out_err_msg = "duplicate_pts_outparm";
-                        return FRAME_STATUS_ERR_OUTPARMS_MEM;
+                        return FRAME_STATUS_ERR_DUPLICATE_OUTPARM;
                     }
                     pts_arr = (FScriptArray*)cur->PropAddr;
                 }
             }
+            if (scan_limit) {
+                *out_err_msg = "outparm_scan_limit";
+                return FRAME_STATUS_ERR_OUTPARM_SCAN_LIMIT;
+            }
             if (!ps_arr || !pts_arr) {
+                // A readable, fully scanned OutParms chain that does not contain
+                // the configured property identities means the frame's UFunction
+                // signature does not match the resolved properties: that IS an
+                // identity/ABI mismatch. ("We ran out of nodes" was handled above
+                // as a data-class skip.)
                 *out_err_msg = "unmatched_outparm_props";
                 return FRAME_STATUS_ERR_MISSING_PROP_ID;
             }
             InterlockedExchange(&g_outparam_mode, 1);
+            mode = 1;
         } else if (locals && cfg.ps_offset >= 0 && cfg.pts_offset >= 0 &&
                    cfg.ps_offset != cfg.pts_offset &&
                    cfg.ps_offset <= 4096 && cfg.pts_offset <= 4096) {
+            // Locals fallback: the offsets come exclusively from
+            // FnGetOffsetInternal (MED-7/MED-8), never from config.cfg.
             int32_t max_off = (cfg.ps_offset > cfg.pts_offset) ? cfg.ps_offset : cfg.pts_offset;
             size_t needed = (size_t)max_off + sizeof(FScriptArray);
             if (!is_valid_mem(locals, needed, false)) {
                 *out_err_msg = "locals_unreadable";
-                return FRAME_STATUS_ERR_OUTPARMS_MEM;
+                return FRAME_STATUS_ERR_OUTPARM_UNAVAILABLE;
             }
             ps_arr = (FScriptArray*)(locals + cfg.ps_offset);
             pts_arr = (FScriptArray*)(locals + cfg.pts_offset);
             InterlockedExchange(&g_outparam_mode, 2);
+            mode = 2;
         } else {
+            // No OutParms and no usable Locals fallback (resolver unavailable):
+            // skip this frame as data class instead of latching a restart.
             *out_err_msg = "missing_outparms";
-            return FRAME_STATUS_ERR_OUTPARMS_MEM;
+            return FRAME_STATUS_ERR_OUTPARM_UNAVAILABLE;
         }
 
         int32_t ps_num = ps_arr->Num;
@@ -1031,14 +1502,23 @@ static int extract_and_validate_frame_seh(
         int32_t pt_num = pts_arr->Num;
         int32_t pt_max = pts_arr->Max;
 
-        if (ps_num < 0 || ps_num > ps_max || ps_max > MAX_ARRAY_ELEMENTS ||
-            pt_num < 0 || pt_num > pt_max || pt_max > MAX_ARRAY_ELEMENTS ||
-            ps_num != pt_num) {
+        // LOW-12: hard-invalid numbers (negative, Num > Max, mismatched lengths,
+        // absurd capacity) may quarantine; a consistent frame that is merely
+        // larger than MAX_ARRAY_ELEMENTS is skipped without quarantining.
+        if (ps_num < 0 || pt_num < 0 || ps_max < 0 || pt_max < 0 ||
+            ps_num > ps_max || pt_num > pt_max || ps_num != pt_num ||
+            ps_max > MAX_ARRAY_CAPACITY || pt_max > MAX_ARRAY_CAPACITY) {
             *out_err_msg = "array_bounds_mismatch";
             return FRAME_STATUS_ERR_ARRAY_BOUNDS;
         }
+        if (pt_num > MAX_ARRAY_ELEMENTS) {
+            *out_err_msg = "array_too_large";
+            return FRAME_STATUS_ERR_ARRAY_TOO_LARGE;
+        }
 
         if (pt_num == 0) {
+            out_snap->count = 0;
+            out_snap->outparam_mode = mode;
             return FRAME_STATUS_OK_EMPTY;
         }
 
@@ -1050,8 +1530,10 @@ static int extract_and_validate_frame_seh(
             return FRAME_STATUS_ERR_ARRAY_DATA;
         }
 
-        *out_ps_arr = ps_arr;
-        *out_pts_arr = pts_arr;
+        out_snap->count = pt_num;
+        out_snap->ps_data = (const uint64_t*)ps_arr->Data;
+        out_snap->pts_data = (int32_t*)pts_arr->Data;
+        out_snap->outparam_mode = mode;
         return FRAME_STATUS_OK;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         *out_err_msg = "seh_exception";
@@ -1069,15 +1551,24 @@ static bool check_game_thread_seh(FnIsInGameThread fn, bool* out_in_game_thread)
     }
 }
 
-static int check_target_frame_node_seh(const uint64_t* q, uint64_t hunter_fn, const char** out_err_msg) {
+// Armed-path probe. MED-11: the armed path used to pay one or two VirtualQuery
+// calls on EVERY Blueprint call before the cheap node comparison. The node
+// comparison must come first (same ordering as the disarmed probe below); only a
+// frame that claims to be our target pays for the readability check. Reading
+// q[NODE]/q[OBJECT] on an unreadable frame faults into the handler and is
+// reported as an unreadable frame, exactly like the explicit check used to.
+// Both the node and the context UObject are snapshotted inside this fault
+// boundary (finding 24/37); the caller never re-reads the FFrame outside it.
+static int check_target_frame_node_seh(const uint64_t* q, uint64_t hunter_fn, uint64_t* out_object, const char** out_err_msg) {
     __try {
+        if (q[FFRAME_OFF_NODE] != hunter_fn) {
+            return FRAME_STATUS_SKIP;
+        }
         if (!is_valid_mem(q, FFRAME_MIN_BYTES, false)) {
             *out_err_msg = "fframe_unreadable";
             return FRAME_STATUS_ERR_FRAME_MEM;
         }
-        if (q[FFRAME_OFF_NODE] != hunter_fn) {
-            return FRAME_STATUS_SKIP;
-        }
+        *out_object = q[FFRAME_OFF_OBJECT];
         return FRAME_STATUS_OK;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         *out_err_msg = "seh_exception";
@@ -1089,11 +1580,12 @@ static int check_target_frame_node_seh(const uint64_t* q, uint64_t hunter_fn, co
 // that the hook matches its target (M10) without paying VirtualQuery on every
 // unrelated Blueprint call. Faults are treated as an unreadable frame and never
 // latch anything, because a disarmed hook must not arm itself via garbage.
-static int probe_target_frame_node_seh(const uint64_t* q, uint64_t hunter_fn, const char** out_err_msg) {
+static int probe_target_frame_node_seh(const uint64_t* q, uint64_t hunter_fn, uint64_t* out_object, const char** out_err_msg) {
     __try {
         if (q[FFRAME_OFF_NODE] != hunter_fn) {
             return FRAME_STATUS_SKIP;
         }
+        *out_object = q[FFRAME_OFF_OBJECT];
         return FRAME_STATUS_OK;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         *out_err_msg = "frame_unreadable";
@@ -1178,6 +1670,128 @@ static bool verify_param_types(
     return false;
 }
 
+// MED-11: cached PlayerState-pointer readability check, called with g_lock held
+// exclusive. The address is only used as a lookup key (the hook never
+// dereferences PlayerState memory), so a positive VirtualQuery result from the
+// immediately preceding frame may be reused for one more frame; everything else
+// re-probes. This removes one VirtualQuery per record per frame from under the
+// exclusive lock without changing what is written.
+static bool ps_addr_readable_locked(uint64_t addr) {
+    if (!addr || !is_canonical_ptr((const void*)(uintptr_t)addr)) return false;
+    for (int i = 0; i < PS_ADDR_CACHE_SIZE; i++) {
+        const PsAddrProbe& probe = g_ps_addr_cache[i];
+        if (probe.addr == addr &&
+            (probe.frame_seq == g_frame_seq || probe.frame_seq + 1 == g_frame_seq)) {
+            return probe.readable != 0;
+        }
+    }
+    const bool readable = is_valid_mem((const void*)(uintptr_t)addr, 16, false);
+    PsAddrProbe& slot = g_ps_addr_cache[g_ps_addr_cache_next];
+    slot.addr = addr;
+    slot.frame_seq = g_frame_seq;
+    slot.readable = readable ? 1 : 0;
+    g_ps_addr_cache_next = (g_ps_addr_cache_next + 1) % PS_ADDR_CACHE_SIZE;
+    return readable;
+}
+
+// Scoring pass. The caller holds g_lock EXCLUSIVELY for the whole call, so a
+// fault can never leave the lock held and the state re-check below observes the
+// same lock as the writes. Every foreign-memory dereference and every point
+// write happens inside this fault boundary (finding 24); the state is re-checked
+// under this lock before the first point is written (finding 06), and the lease
+// is enforced here as well (contract v1.1.3).
+static int score_frame_locked_seh(const FrameSnapshot& snap, const RuntimeConfig& cfg) {
+    __try {
+        // Re-check before writing: a concurrent command may have disarmed,
+        // re-configured, quarantined or re-armed the hook between the
+        // shared-lock snapshot above and this exclusive section.
+        if (!g_config.enabled || !g_config.param_types_ok || g_abi_latched || g_data_warn ||
+            g_arm_pending_roster) {
+            return FRAME_STATUS_SKIP;
+        }
+        // The target identity must still match under the lock. The generation is
+        // deliberately NOT compared: a concurrent accepted configure that keeps
+        // the same target identity is harmless for this frame (the scoring pass
+        // uses the current round mode/min_points, and the array widths were
+        // verified at configure time).
+        if (g_config.hunter_fn != cfg.hunter_fn ||
+            g_config.ps_prop != cfg.ps_prop ||
+            g_config.pts_prop != cfg.pts_prop) {
+            return FRAME_STATUS_SKIP;
+        }
+        // Lease: an armed hook whose Lua side stopped acknowledging must not
+        // keep scaling. Non-latching and reported once per expiry.
+        if (g_lease_expired || (uint64_t)GetTickCount64() > g_lease_deadline_ms) {
+            expire_lease_locked();
+            return FRAME_STATUS_SKIP;
+        }
+
+        const int active_round_mode = g_config.round_mode;
+        const int32_t active_min_points = g_config.min_points;
+        // LOW-11: data warnings are collected for the whole frame and counted
+        // ONCE after the loop, so N bad records in one frame advance
+        // g_consec_warn by exactly one (a frame is the unit the quarantine limit
+        // documents).
+        g_frame_seq++;
+        const char* frame_warn_status = nullptr;
+        const int32_t n = snap.count;
+        const uint64_t* ps_data = snap.ps_data;
+        int32_t* pts_data = snap.pts_data;
+
+        for (int32_t i = 0; i < n; i++) {
+            if (g_abi_latched || g_data_warn) break;
+            uint64_t ps_addr = ps_data[i];
+            int32_t base_pts = pts_data[i];
+            if (!ps_addr || base_pts <= 0) continue;
+
+            // Per-entry sanitization (data class): a single bad PlayerState
+            // pointer or out-of-range point value only skips that entry.
+            if ((ps_addr & 7ULL) != 0 || !ps_addr_readable_locked(ps_addr)) {
+                frame_warn_status = "bad_playerstate_ptr";
+                continue;
+            }
+            if (base_pts > MAX_BASE_POINTS) {
+                frame_warn_status = "points_out_of_range";
+                continue;
+            }
+
+            PlayerEntry* ent = find_entry(ps_addr);
+            if (!ent) {
+                // MED-14: a player present in the frame but absent from the
+                // roster used to disappear without a trace.
+                g_entry_misses += 1;
+                strncpy_s(g_last_miss_status, sizeof(g_last_miss_status), "missing_entry", _TRUNCATE);
+                continue;
+            }
+
+            const double mult = clamp_mult(ent->mult);
+            int32_t scaled_pts = 0;
+            if (!apply_scale_safe(base_pts, mult, active_round_mode, active_min_points, &ent->carry, &scaled_pts)) {
+                frame_warn_status = "points_out_of_range";
+                continue;
+            }
+            pts_data[i] = scaled_pts;
+
+            ent->base_total += base_pts;
+            ent->scaled_total += scaled_pts;
+            ent->hits += 1;
+
+            g_total_events += 1;
+            g_total_base += base_pts;
+            g_total_scaled += scaled_pts;
+            record_recent(ps_addr, base_pts, scaled_pts, mult, ent->carry);
+        }
+        if (frame_warn_status) {
+            record_data_warn_locked(frame_warn_status);
+        } else {
+            g_consec_warn = 0;
+        }
+        return FRAME_STATUS_OK;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return FRAME_STATUS_ERR_SEH_FAULT;
+    }
+}
+
 static int process_frame_core(void* ctx, uint64_t* q, void* res) {
     (void)res;
 
@@ -1190,13 +1804,14 @@ static int process_frame_core(void* ctx, uint64_t* q, void* res) {
 
     const bool scaling_enabled = cfg.enabled && cfg.param_types_ok;
     const char* err_msg = nullptr;
+    uint64_t frame_object = 0;
 
     // Filter unrelated Blueprint calls before enforcing GameThread: UE5 worker
     // threads (e.g. AnimBP / TaskGraph) can execute other UFunctions via
     // ProcessLocalScriptFunction while AddtoViewDatas(Server) runs on GameThread.
     int node_status = scaling_enabled
-        ? check_target_frame_node_seh(q, cfg.hunter_fn, &err_msg)
-        : probe_target_frame_node_seh(q, cfg.hunter_fn, &err_msg);
+        ? check_target_frame_node_seh(q, cfg.hunter_fn, &frame_object, &err_msg)
+        : probe_target_frame_node_seh(q, cfg.hunter_fn, &frame_object, &err_msg);
 
     if (node_status == FRAME_STATUS_SKIP) {
         InterlockedIncrement(&g_target_skips);
@@ -1214,13 +1829,20 @@ static int process_frame_core(void* ctx, uint64_t* q, void* res) {
     }
 
     // The UFunction identity matched: the hook found its target, independent of
-    // whether scaling happens afterwards (M10).
+    // whether scaling happens afterwards (M10). Finding 37: a changed ctx
+    // UObject pointer (context/world/pawn change) starts a new match epoch.
     InterlockedIncrement(&g_target_matches);
+    note_match_context(frame_object);
 
     if (!scaling_enabled) {
         if (cfg.enabled && !cfg.param_types_ok) {
-            latch_abi_fault("param_type_mismatch");
-            return FRAME_STATUS_ERR_PARAM_TYPES;
+            // HIGH-1 defence in depth: no writer may put enabled=1 together
+            // with unverified parameter types (CmdSyncMultipliers gates this,
+            // CmdConfigure fails closed). If it ever happens, do NOT latch an
+            // unrecoverable ABI fault for it: report a non-latching data-class
+            // warning and skip the frame.
+            record_data_warn("mult_param_types_pending");
+            return FRAME_STATUS_SKIP;
         }
         return FRAME_STATUS_SKIP;
     }
@@ -1237,12 +1859,16 @@ static int process_frame_core(void* ctx, uint64_t* q, void* res) {
         return FRAME_STATUS_ERR_NOT_GAME_THREAD;
     }
 
-    FScriptArray* ps_arr = nullptr;
-    FScriptArray* pts_arr = nullptr;
-
-    int status = extract_and_validate_frame_seh(ctx, q, cfg, &ps_arr, &pts_arr, &err_msg);
+    FrameSnapshot snap;
+    int status = extract_and_validate_frame_seh(ctx, q, cfg, &snap, &err_msg);
 
     if (status < 0) {
+        if (status == FRAME_STATUS_ERR_ARRAY_TOO_LARGE) {
+            // LOW-12: "more elements than we handle" is a soft skip: report it,
+            // but never count it toward the quarantine latch.
+            record_data_diag(err_msg ? err_msg : "array_too_large");
+            return status;
+        }
         if (is_data_class_status(status)) {
             record_data_warn(err_msg ? err_msg : "array_bounds_mismatch");
             return status;
@@ -1260,65 +1886,16 @@ static int process_frame_core(void* ctx, uint64_t* q, void* res) {
         return status;
     }
 
-    int32_t n = pts_arr->Num;
-    uint64_t* ps_data = (uint64_t*)ps_arr->Data;
-    int32_t* pts_data = (int32_t*)pts_arr->Data;
-
+    // Finding 24: the mutation pass runs entirely inside its own fault boundary
+    // and only uses values snapshotted inside the validation boundary above.
     AcquireSRWLockExclusive(&g_lock);
-    if (!g_config.enabled || !g_config.param_types_ok || g_abi_latched || g_data_warn ||
-        g_config.hunter_fn != cfg.hunter_fn ||
-        g_config.ps_prop != cfg.ps_prop ||
-        g_config.pts_prop != cfg.pts_prop) {
-        ReleaseSRWLockExclusive(&g_lock);
-        return FRAME_STATUS_SKIP;
-    }
-    const int active_round_mode = g_config.round_mode;
-    const int32_t active_min_points = g_config.min_points;
-    int frame_warns = 0;
-
-    for (int32_t i = 0; i < n; i++) {
-        if (g_abi_latched || g_data_warn) break;
-        uint64_t ps_addr = ps_data[i];
-        int32_t base_pts = pts_data[i];
-        if (!ps_addr || base_pts <= 0) continue;
-
-        // Per-entry sanitization (data class): a single bad PlayerState pointer
-        // or out-of-range point value only skips that entry.
-        if ((ps_addr & 7ULL) != 0 || !is_valid_mem((const void*)(uintptr_t)ps_addr, 16, false)) {
-            record_data_warn_locked("bad_playerstate_ptr");
-            frame_warns++;
-            continue;
-        }
-        if (base_pts > MAX_BASE_POINTS) {
-            record_data_warn_locked("points_out_of_range");
-            frame_warns++;
-            continue;
-        }
-
-        PlayerEntry* ent = find_entry(ps_addr);
-        if (!ent) continue;
-
-        const double mult = clamp_mult(ent->mult);
-        int32_t scaled_pts = 0;
-        if (!apply_scale_safe(base_pts, mult, active_round_mode, active_min_points, &ent->carry, &scaled_pts)) {
-            record_data_warn_locked("points_out_of_range");
-            frame_warns++;
-            continue;
-        }
-        pts_data[i] = scaled_pts;
-
-        ent->base_total += base_pts;
-        ent->scaled_total += scaled_pts;
-        ent->hits += 1;
-
-        g_total_events += 1;
-        g_total_base += base_pts;
-        g_total_scaled += scaled_pts;
-        record_recent(ps_addr, base_pts, scaled_pts, mult, ent->carry);
-    }
-    if (frame_warns == 0) g_consec_warn = 0;
+    const int score_status = score_frame_locked_seh(snap, cfg);
     ReleaseSRWLockExclusive(&g_lock);
-    return FRAME_STATUS_OK;
+
+    if (score_status == FRAME_STATUS_ERR_SEH_FAULT) {
+        latch_abi_fault("seh_exception");
+    }
+    return score_status;
 }
 
 static int OnPreProcessLocalScript(RC::Unreal::UObject* ctx, RC::Unreal::FFrame& stack, void* res) {
@@ -1346,12 +1923,15 @@ __declspec(dllexport) void __cdecl CmdTestSetModRoot(const wchar_t* root) {
     AcquireSRWLockExclusive(&g_lock);
     g_path_ok = false;
     g_mod_root[0] = L'\0';
+    g_instance_dir[0] = L'\0';
     if (fits) {
         size_t root_len = wcslen(path);
-        // Worst case suffix: "\runtime\stats.4294967295.tmp".
-        if (root_len + 32 < MAX_PATH) {
+        // Worst case suffix: "\runtime\i_12345678\stats.4294967295.tmp".
+        if (root_len + 48 < MAX_PATH) {
             wcsncpy_s(g_mod_root, MAX_PATH, path, _TRUNCATE);
             g_path_ok = true;
+            init_instance_token_locked();
+            recompute_instance_dir_locked();
         }
     }
     ReleaseSRWLockExclusive(&g_lock);
@@ -1372,6 +1952,87 @@ __declspec(dllexport) void __cdecl CmdTestSetGameThreadGuard(int present) {
     g_is_in_game_thread = present ? &test_is_in_game_thread : nullptr;
 }
 
+// v1.1.3 test hooks: simulate separate game processes (two instance tokens),
+// force a lease expiry, and order two overlapping CmdConfigure commits.
+static volatile LONG g_test_cfg_gate_armed = 0;
+static volatile LONG g_test_cfg_gate_reached = 0;
+static HANDLE g_test_cfg_gate_event = nullptr;
+
+__declspec(dllexport) uint32_t __cdecl CmdTestGetInstanceToken() {
+    return g_instance_token_value;
+}
+
+// Switch the simulated process identity: recomputes the token/directory and
+// invalidates ALL per-instance state (config snapshot, roster, lease, gens) so a
+// scenario can prove that instance A and instance B never share files/state.
+__declspec(dllexport) void __cdecl CmdTestSetInstanceToken(unsigned int token) {
+    if (token == 0) token = 1;
+    AcquireSRWLockExclusive(&g_lock);
+    g_instance_token_value = token;
+    fmt_line(g_instance_token, sizeof(g_instance_token), "%08x", token);
+    recompute_instance_dir_locked();
+    g_config.enabled = false;
+    g_config.param_types_ok = false;
+    g_config.hunter_fn = 0;
+    g_config.ps_prop = 0;
+    g_config.pts_prop = 0;
+    g_config.ps_offset = -1;
+    g_config.pts_offset = -1;
+    g_config.config_gen = 0;
+    g_param_size_ps = -1;
+    g_param_size_pts = -1;
+    g_arm_pending_roster = false;
+    g_data_warn = false;
+    g_consec_warn = 0;
+    g_ipc_consec_warn = 0;
+    g_entry_count = 0;
+    memset(g_entries, 0, sizeof(g_entries));
+    g_roster_rows = 0;
+    g_round_token = 0;
+    g_mult_gen = 0;
+    g_sync_gen = 0;
+    g_lease_expired = false;
+    g_lease_warned = false;
+    g_lease_deadline_ms = 0;
+    ReleaseSRWLockExclusive(&g_lock);
+    ensure_runtime_dir();
+}
+
+// Force the armed lifetime to look expired: the next armed frame must stop
+// scaling without a 6-second sleep in the harness.
+__declspec(dllexport) void __cdecl CmdTestExpireLease() {
+    AcquireSRWLockExclusive(&g_lock);
+    g_lease_deadline_ms = 0;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
+// Arm a one-shot gate inside CmdConfigure, after its cheap pre-checks and just
+// before the exclusive commit. The harness releases the event to let the
+// delayed call commit, which deterministically orders two overlapping commits.
+__declspec(dllexport) void __cdecl CmdTestArmConfigureGate(void* release_event) {
+    g_test_cfg_gate_event = (HANDLE)release_event;
+    InterlockedExchange(&g_test_cfg_gate_reached, 0);
+    InterlockedExchange(&g_test_cfg_gate_armed, 1);
+}
+
+__declspec(dllexport) int __cdecl CmdTestConfigureGateReached() {
+    return (int)InterlockedCompareExchange(&g_test_cfg_gate_reached, 0, 0);
+}
+
+// Test-only replacement for the UE4SS FnGetOffsetInternal export (MED-7/MED-8).
+// Pass nullptr to simulate "resolver unavailable": the Locals fallback must stay
+// disabled and frames without OutParms must be data-class skips. Changing the
+// resolver also invalidates the offsets committed by the last CmdConfigure (the
+// harness must configure again to re-resolve them), so one scenario cannot leak
+// injected offsets into the next.
+__declspec(dllexport) void __cdecl CmdTestSetOffsetResolver(FnGetOffsetValue fn) {
+    AcquireSRWLockExclusive(&g_lock);
+    g_test_offset_resolver = fn;
+    g_config.ps_offset = -1;
+    g_config.pts_offset = -1;
+    ReleaseSRWLockExclusive(&g_lock);
+}
+
 __declspec(dllexport) void __cdecl CmdTestResetLatch() {
     AcquireSRWLockExclusive(&g_lock);
     g_abi_latched = false;
@@ -1379,6 +2040,23 @@ __declspec(dllexport) void __cdecl CmdTestResetLatch() {
     g_abi_errors = 0;
     g_warn_count = 0;
     g_consec_warn = 0;
+    g_ipc_consec_warn = 0;
+    g_entry_misses = 0;
+    strncpy_s(g_last_miss_status, sizeof(g_last_miss_status), "none", _TRUNCATE);
+    memset(g_ps_addr_cache, 0, sizeof(g_ps_addr_cache));
+    g_ps_addr_cache_next = 0;
+    g_frame_seq = 0;
+    // Test scaffold: generations/round token are reset so independent scenarios
+    // are not rejected by the LOW-14a monotonic-generation rule.
+    g_config.config_gen = 0;
+    g_mult_gen = 0;
+    g_round_token = 0;
+    // Test scaffold: a negative ABI re-check / expired lease must not leak into
+    // an independent scenario.
+    g_arm_pending_roster = false;
+    g_lease_expired = false;
+    g_lease_warned = false;
+    g_lease_deadline_ms = (uint64_t)GetTickCount64() + LEASE_DURATION_MS;
     strncpy_s(g_abi_status, sizeof(g_abi_status), "test_reset", _TRUNCATE);
     strncpy_s(g_last_warn_status, sizeof(g_last_warn_status), "none", _TRUNCATE);
     g_config.enabled = false;
@@ -1461,6 +2139,79 @@ static bool has_export_with_prefix(HMODULE mod, const char* prefix) {
     }
 }
 
+// MED-10: compare the module's import table against the CRT modules that are
+// provably incompatible with this /MD release build. A debug CRT in UE4SS.dll
+// means _ITERATOR_DEBUG_LEVEL/_DEBUG differ, so the std::function passed across
+// the DLL boundary would corrupt the heap before any frame validation runs.
+static bool ascii_name_equals_ci(const char* name, size_t available, const char* expected) {
+    const size_t len = strlen(expected);
+    if (available < len + 1) return false;
+    for (size_t i = 0; i < len; i++) {
+        char a = name[i];
+        char b = expected[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b) return false;
+    }
+    return name[len] == '\0';
+}
+
+static bool image_imports_debug_crt_impl(HMODULE mod) {
+    static const char* const kDebugCrtModules[] = {
+        "msvcp140d.dll",
+        "msvcp140d_atomic_wait.dll",
+        "vcruntime140d.dll",
+        "vcruntime140_1d.dll",
+        "ucrtbased.dll"
+    };
+    if (!mod) return false;
+    BYTE* base = (BYTE*)mod;
+    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    IMAGE_NT_HEADERS* nt = (IMAGE_NT_HEADERS*)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+
+    const DWORD image_size = nt->OptionalHeader.SizeOfImage;
+    IMAGE_SECTION_HEADER* sections = IMAGE_FIRST_SECTION(nt);
+    const WORD section_count = nt->FileHeader.NumberOfSections;
+    if (section_count == 0 || section_count > 96) return false;
+
+    IMAGE_DATA_DIRECTORY* dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir->VirtualAddress || dir->Size < sizeof(IMAGE_IMPORT_DESCRIPTOR)) return false;
+    if (dir->VirtualAddress >= image_size) return false;
+    size_t desc_count = (size_t)(dir->Size / sizeof(IMAGE_IMPORT_DESCRIPTOR));
+    if (desc_count == 0 || desc_count > 1024) return false;
+    if (!image_rva_to_section(sections, section_count, dir->VirtualAddress,
+                              desc_count * sizeof(IMAGE_IMPORT_DESCRIPTOR))) {
+        return false;
+    }
+
+    const IMAGE_IMPORT_DESCRIPTOR* imports = (const IMAGE_IMPORT_DESCRIPTOR*)(base + dir->VirtualAddress);
+    for (size_t i = 0; i < desc_count; i++) {
+        const DWORD name_rva = imports[i].Name;
+        if (name_rva == 0) break; // null terminator entry
+        IMAGE_SECTION_HEADER* name_sec = image_rva_to_section(sections, section_count, name_rva, 2);
+        if (!name_sec) continue;
+        const size_t span = name_sec->Misc.VirtualSize ? name_sec->Misc.VirtualSize : name_sec->SizeOfRawData;
+        if ((size_t)(name_rva - name_sec->VirtualAddress) >= span) continue;
+        const size_t available = span - (size_t)(name_rva - name_sec->VirtualAddress);
+        const char* name = (const char*)(base + name_rva);
+        for (size_t k = 0; k < sizeof(kDebugCrtModules) / sizeof(kDebugCrtModules[0]); k++) {
+            if (ascii_name_equals_ci(name, available, kDebugCrtModules[k])) return true;
+        }
+    }
+    return false;
+}
+
+static bool image_imports_debug_crt(HMODULE mod) {
+    __try {
+        return image_imports_debug_crt_impl(mod);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 static void read_ue4ss_version(HMODULE ue4ss) {
     wchar_t mod_path[MAX_PATH] = {0};
     AcquireSRWLockExclusive(&g_lock);
@@ -1478,15 +2229,22 @@ static void read_ue4ss_version(HMODULE ue4ss) {
         UINT len = 0;
         if (VerQueryValueW(buf, L"\\", (LPVOID*)&ffi, &len) && ffi && len >= sizeof(VS_FIXEDFILEINFO)) {
             char version[64];
-            fmt_line(
+            // NIT-4: the %u arguments are WORDs promoted to int; cast explicitly so
+            // the varargs types match, and make a truncation visible to the caller
+            // (an unprintable version must fail closed at the allowlist, not pass
+            // through a silently truncated string).
+            const int written = fmt_line(
                 version,
                 sizeof(version),
                 "%u.%u.%u.%u",
-                HIWORD(ffi->dwFileVersionMS),
-                LOWORD(ffi->dwFileVersionMS),
-                HIWORD(ffi->dwFileVersionLS),
-                LOWORD(ffi->dwFileVersionLS)
+                (unsigned)HIWORD(ffi->dwFileVersionMS),
+                (unsigned)LOWORD(ffi->dwFileVersionMS),
+                (unsigned)HIWORD(ffi->dwFileVersionLS),
+                (unsigned)LOWORD(ffi->dwFileVersionLS)
             );
+            if (written < 0) {
+                strncpy_s(version, sizeof(version), "unprintable_ue4ss_version", _TRUNCATE);
+            }
             AcquireSRWLockExclusive(&g_lock);
             strncpy_s(g_ue4ss_version, sizeof(g_ue4ss_version), version, _TRUNCATE);
             ReleaseSRWLockExclusive(&g_lock);
@@ -1538,19 +2296,19 @@ static bool call_reg_pls(FnRegPLS reg_pls) {
     }
 }
 
+// Resolves property identities that the config file did not provide. Offsets are
+// deliberately NOT resolved here any more: they come exclusively from
+// resolve_offsets_from_ue4ss_seh (MED-7/MED-8).
 static bool resolve_props_from_ue4ss_seh(
     uint64_t hu_fn,
     uint64_t* io_ps_prop,
-    uint64_t* io_pts_prop,
-    int32_t* io_ps_offset,
-    int32_t* io_pts_offset
+    uint64_t* io_pts_prop
 ) {
     HMODULE ue4ss = GetModuleHandleA("UE4SS.dll");
     if (!ue4ss || !hu_fn || !is_valid_mem((const void*)hu_fn, 0xE0, false)) return false;
 
     FnFNameCtor fname_ctor = (FnFNameCtor)GetProcAddress(ue4ss, kFNameCtorExport);
     FnFindProperty find_prop = (FnFindProperty)GetProcAddress(ue4ss, kFindPropertyExport);
-    FnGetOffsetInternal get_offset = (FnGetOffsetInternal)GetProcAddress(ue4ss, kGetOffsetInternalExport);
     if (!fname_ctor || !find_prop) return false;
 
     __try {
@@ -1570,18 +2328,26 @@ static bool resolve_props_from_ue4ss_seh(
                 if (is_canonical_ptr(p)) *io_pts_prop = (uint64_t)p;
             }
         }
-        if (get_offset) {
-            if (*io_ps_prop && *io_ps_offset < 0 && is_valid_mem((const void*)(*io_ps_prop), 0x48, false)) {
-                *io_ps_offset = get_offset((const void*)(*io_ps_prop));
-            }
-            if (*io_pts_prop && *io_pts_offset < 0 && is_valid_mem((const void*)(*io_pts_prop), 0x48, false)) {
-                *io_pts_offset = get_offset((const void*)(*io_pts_prop));
-            }
-        }
         return (*io_ps_prop != 0 && *io_pts_prop != 0 && *io_ps_prop != *io_pts_prop);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+// Publish the token before Lua reads it via os.getenv. Native callers
+// (L == nullptr) also receive the token as a signed int32. A Lua caller
+// receives zero results, as required by the lua_CFunction convention.
+// Returns 0 only when the mod root/path is unusable (path_too_long).
+__declspec(dllexport) int CmdGetInstanceId(void* L) {
+    if (!g_path_ok) return 0;
+    ensure_instance_token_published();
+    AcquireSRWLockExclusive(&g_lock);
+    init_instance_token_locked();
+    const uint32_t tok = g_instance_token_value;
+    ReleaseSRWLockExclusive(&g_lock);
+    ensure_runtime_dir();
+    if (L != nullptr) return 0;
+    return (int)(int32_t)tok;
 }
 
 // Note on return convention for all Cmd* exports:
@@ -1589,12 +2355,14 @@ static bool resolve_props_from_ue4ss_seh(
 // (int fn(lua_State* L)) where the return value is the number of Lua stack
 // results pushed! Returning non-zero without pushing onto L corrupts Lua's stack.
 // Therefore: when L != nullptr (Lua), Cmd* always returns 0 and communicates
-// outcomes via runtime/stats.txt (stats_seq, config_gen, mult_gen, last_cmd_status).
-// When L == nullptr (direct native C++ callers/tests), Cmd* returns 0 on success
-// and -1 on error.
+// outcomes via <instance>\stats.txt (stats_seq, config_gen, mult_gen,
+// last_cmd_status). When L == nullptr (direct native C++ callers/tests), Cmd*
+// returns 0 on success and -1 on error. CmdGetInstanceId is the documented
+// exception: it returns the per-process token as a signed int32.
 __declspec(dllexport) int CmdEnsureHook(void* L) {
+    ensure_instance_token_published();
     AcquireSRWLockExclusive(&g_lock);
-    init_instance_id_locked();
+    init_instance_token_locked();
     ReleaseSRWLockExclusive(&g_lock);
 
     if (!g_path_ok) {
@@ -1629,6 +2397,18 @@ __declspec(dllexport) int CmdEnsureHook(void* L) {
         InterlockedExchange(&g_registered, 0);
         set_abi_status("unsupported_ue4ss_version", 0, false);
         set_last_cmd_status("unsupported_ue4ss_version");
+        return L ? 0 : -1;
+    }
+
+    // MED-10: a debug-CRT UE4SS.dll cannot share std::function/std::string
+    // objects with this /MD release plugin (different _ITERATOR_DEBUG_LEVEL and
+    // CRT heaps), so refuse to register instead of corrupting memory on the
+    // first callback. Release-CRT builds are accepted; `toolset=` remains a
+    // diagnostic field for those (see the header contract).
+    if (image_imports_debug_crt(ue4ss)) {
+        InterlockedExchange(&g_registered, 0);
+        set_abi_status("unsupported_ue4ss_toolset", 0, false);
+        set_last_cmd_status("unsupported_ue4ss_toolset");
         return L ? 0 : -1;
     }
 
@@ -1689,6 +2469,10 @@ struct ParsedConfig {
     bool saw_cfg_gen;
     bool saw_checksum;
     bool saw_instance_id;
+    // MED-8: the keys are still parsed (backward compatibility) but the values
+    // are never committed; these flags only drive `offset_override_ignored`.
+    bool saw_ps_offset;
+    bool saw_pts_offset;
 };
 
 // Returns nullptr on success or a stable status string on failure.
@@ -1704,7 +2488,13 @@ static const char* parse_config_file(const char* content, size_t len, ParsedConf
 
     while (next_ipc_line(&cursor, &raw_line, &line_len)) {
         if (line_len > MAX_IPC_LINE_BYTES) return "config_line_too_long";
-        if (has_control_bytes(raw_line, line_len)) return "control_byte_in_label";
+        // Trailing CR bytes are line-ending noise (a CRLF materialized twice by
+        // a text-mode writer); the canonical rule trims them, so they must not
+        // be reported as control bytes. Everything else is checked by exact
+        // length (embedded NULs stay detectable, L5).
+        size_t control_len = line_len;
+        while (control_len > 0 && raw_line[control_len - 1] == '\r') control_len--;
+        if (has_control_bytes(raw_line, control_len)) return "control_byte_in_label";
         char line[MAX_IPC_LINE_BYTES + 1];
         memcpy(line, raw_line, line_len);
         line[line_len] = '\0';
@@ -1735,15 +2525,19 @@ static const char* parse_config_file(const char* content, size_t len, ParsedConf
         } else if (strncmp(line, "pts_prop=", 9) == 0) {
             if (!parse_hex_u64_strict(line + 9, &out->pts_prop)) return "config_malformed";
         } else if (strncmp(line, "ps_offset=", 10) == 0) {
+            // MED-8: accepted for backward compatibility, never used to form
+            // pointers and never committed (see CmdConfigure).
             if (!parse_i32_dec_strict(line + 10, &out->ps_offset) ||
                 out->ps_offset < 0 || out->ps_offset > 4096) {
                 return "config_malformed";
             }
+            out->saw_ps_offset = true;
         } else if (strncmp(line, "pts_offset=", 11) == 0) {
             if (!parse_i32_dec_strict(line + 11, &out->pts_offset) ||
                 out->pts_offset < 0 || out->pts_offset > 4096) {
                 return "config_malformed";
             }
+            out->saw_pts_offset = true;
         } else if (strncmp(line, "enabled=", 8) == 0) {
             int32_t en_v = 0;
             if (!parse_i32_dec_strict(line + 8, &en_v) || (en_v != 0 && en_v != 1)) return "config_malformed";
@@ -1782,11 +2576,21 @@ static const char* parse_config_file(const char* content, size_t len, ParsedConf
 }
 
 __declspec(dllexport) int CmdConfigure(void* L) {
+    ensure_instance_token_published();
     ensure_runtime_dir();
     AcquireSRWLockExclusive(&g_lock);
-    init_instance_id_locked();
-    const uint64_t my_instance = g_instance_id;
+    init_instance_token_locked();
+    const uint32_t my_token = g_instance_token_value;
     ReleaseSRWLockExclusive(&g_lock);
+
+    // LOW-13: without the cached "C" locale every float parse/format would be
+    // unsafe (NULL into a *_l CRT function terminates the game process in
+    // release); refuse the command cleanly before parsing anything. Non-latching.
+    if (!c_locale()) {
+        record_data_diag("locale_unavailable");
+        set_last_cmd_status("locale_unavailable");
+        return L ? 0 : -1;
+    }
 
     wchar_t path[MAX_PATH];
     if (!require_runtime_path(path, MAX_PATH, L"config.cfg")) return L ? 0 : -1;
@@ -1815,21 +2619,52 @@ __declspec(dllexport) int CmdConfigure(void* L) {
         set_last_cmd_status(parse_status);
         return L ? 0 : -1;
     }
-    if (parsed.saw_instance_id && parsed.instance_id != my_instance) {
-        // M9b: another process owns this file. Non-latching rejection; the
-        // previous valid state is kept and a correct file is accepted later.
-        set_last_cmd_status("foreign_config_instance");
+    // v1.1.3: instance_id=<8 hex token> is MANDATORY in config.cfg. A missing or
+    // mismatched token is the non-latching `foreign_config_instance`; the hook
+    // also drops the effective enablement so it can never scale with a file it
+    // cannot prove belongs to this process.
+    if (!parsed.saw_instance_id || parsed.instance_id > 0xFFFFFFFFULL ||
+        (uint32_t)parsed.instance_id != my_token) {
+        AcquireSRWLockExclusive(&g_lock);
+        g_config.enabled = false;
+        strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "foreign_config_instance", _TRUNCATE);
+        ReleaseSRWLockExclusive(&g_lock);
         return L ? 0 : -1;
     }
-
+    // LOW-14a: a valid-but-older generation (restored .bak, copy from a sync
+    // utility) must not overwrite newer state. Non-latching; equal is fine.
+    if (parsed.saw_cfg_gen) {
+        AcquireSRWLockShared(&g_lock);
+        const uint64_t last_gen = g_config.config_gen;
+        ReleaseSRWLockShared(&g_lock);
+        if (parsed.config_gen < last_gen) {
+            record_data_diag("config_gen_stale");
+            set_last_cmd_status("config_gen_stale");
+            return L ? 0 : -1;
+        }
+    }
     uint64_t hu_fn = parsed.hu_fn;
     uint64_t ps_prop = parsed.ps_prop;
     uint64_t pts_prop = parsed.pts_prop;
-    int32_t ps_offset = parsed.ps_offset;
-    int32_t pts_offset = parsed.pts_offset;
+
+    // MED-8: file-provided offsets are accepted by the parser for backward
+    // compatibility but are NEVER committed and never used to form pointers.
+    if (parsed.saw_ps_offset || parsed.saw_pts_offset) {
+        record_data_diag("offset_override_ignored");
+    }
 
     if (hu_fn != 0 && (ps_prop == 0 || pts_prop == 0)) {
-        resolve_props_from_ue4ss_seh(hu_fn, &ps_prop, &pts_prop, &ps_offset, &pts_offset);
+        resolve_props_from_ue4ss_seh(hu_fn, &ps_prop, &pts_prop);
+    }
+
+    // MED-7: the only accepted source of FProperty offsets is FnGetOffsetInternal,
+    // resolved here for BOTH properties whenever their pointers are known (not
+    // only when a pointer had to be looked up). A missing resolver leaves both
+    // offsets at -1, which disables the Locals fallback without latching.
+    int32_t ps_offset = -1;
+    int32_t pts_offset = -1;
+    if (ps_prop && pts_prop && ps_prop != pts_prop) {
+        resolve_offsets_from_ue4ss_seh(ps_prop, pts_prop, &ps_offset, &pts_offset);
     }
 
     if (parsed.enabled) {
@@ -1857,14 +2692,67 @@ __declspec(dllexport) int CmdConfigure(void* L) {
         AcquireSRWLockExclusive(&g_lock);
         g_param_size_ps = ps_element_size;
         g_param_size_pts = pts_element_size;
+        // Finding 06: ONE exclusive lock invalidates BOTH the scaling permission
+        // (enabled=0) and the previously verified parameter snapshot
+        // (param_types_ok=0, arm_pending_roster=1) and publishes abi_ok=0. The
+        // frame handler re-checks that state before writing any points; scaling
+        // re-arms only after a successful configure AND a roster commit.
+        invalidate_abi_recheck_locked("param_type_mismatch");
+        strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "param_type_mismatch", _TRUNCATE);
         ReleaseSRWLockExclusive(&g_lock);
-        set_abi_status("param_type_mismatch", 0, false);
-        set_last_cmd_status("param_type_mismatch");
         return L ? 0 : -1;
     }
 
+#ifdef SIZESCORE_TEST_EXPORTS
+    // Finding 28 test gate: pause this call after its cheap pre-checks and just
+    // before the exclusive commit so the harness can deterministically order two
+    // overlapping configure commits.
+    if (InterlockedExchange(&g_test_cfg_gate_armed, 0) != 0) {
+        InterlockedExchange(&g_test_cfg_gate_reached, 1);
+        HANDLE ev = g_test_cfg_gate_event;
+        if (ev) WaitForSingleObject(ev, 30000);
+    }
+#endif
+
     AcquireSRWLockExclusive(&g_lock);
-    init_instance_id_locked();
+    init_instance_token_locked();
+    // Finding 28: re-check the command identity (instance token) and the
+    // generation under the SAME exclusive lock that commits the state. A
+    // stale/overlapping call that lost the race must not roll back a newer
+    // accepted configuration; an equal generation is only re-accepted when its
+    // content is compatible (idempotent retry).
+    if (!parsed.saw_instance_id || parsed.instance_id > 0xFFFFFFFFULL ||
+        (uint32_t)parsed.instance_id != g_instance_token_value) {
+        g_config.enabled = false;
+        strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "foreign_config_instance", _TRUNCATE);
+        ReleaseSRWLockExclusive(&g_lock);
+        return L ? 0 : -1;
+    }
+    if (parsed.saw_cfg_gen) {
+        if (parsed.config_gen < g_config.config_gen) {
+            record_data_diag_locked("config_gen_stale");
+            strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "config_gen_stale", _TRUNCATE);
+            ReleaseSRWLockExclusive(&g_lock);
+            return L ? 0 : -1;
+        }
+        if (parsed.config_gen == g_config.config_gen) {
+            // Equal generation is only re-accepted when the CONTENT is compatible
+            // (idempotent retry). Transient flags (enabled, param_types_ok) are
+            // deliberately excluded: CmdDisable/CmdReenable and a negative ABI
+            // re-check change those without changing the configuration identity,
+            // and a same-generation resend must still reach the latch checks.
+            const bool compatible =
+                hu_fn == g_config.hunter_fn && ps_prop == g_config.ps_prop &&
+                pts_prop == g_config.pts_prop && parsed.round_mode == g_config.round_mode &&
+                parsed.min_points == g_config.min_points;
+            if (!compatible) {
+                record_data_diag_locked("config_gen_stale");
+                strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "config_gen_stale", _TRUNCATE);
+                ReleaseSRWLockExclusive(&g_lock);
+                return L ? 0 : -1;
+            }
+        }
+    }
     if (g_abi_latched) {
         g_config.enabled = false;
         strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "restart_required", _TRUNCATE);
@@ -1886,12 +2774,26 @@ __declspec(dllexport) int CmdConfigure(void* L) {
     g_config.pts_offset = pts_offset;
     g_config.round_mode = parsed.round_mode;
     g_config.min_points = parsed.min_points;
-    g_config.enabled = parsed.enabled;
+    // Finding 06: after a negative ABI re-check, even a successful configure may
+    // not arm scaling until a current roster commit has been accepted.
+    g_config.enabled = parsed.enabled && !g_arm_pending_roster;
     g_config.param_types_ok = param_types_ok;
     if (parsed.saw_cfg_gen) g_config.config_gen = parsed.config_gen;
     g_param_size_ps = ps_element_size;
     g_param_size_pts = pts_element_size;
+    // HIGH-2: abi_ok reflects the CURRENT ability to scale, not a historical
+    // event. A successful CmdConfigure proves the ABI works even after a
+    // previous NON-LATCHING negative re-check (which only set abi_ok=0).
+    strncpy_s(g_abi_status, sizeof(g_abi_status), "ok", _TRUNCATE);
+    InterlockedExchange(&g_abi_ok, 1);
     strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "ok", _TRUNCATE);
+    // Contract v1.1.3 lease: every accepted configure extends the armed lifetime;
+    // a fresh accepted configure is what re-arms an expired lease.
+    refresh_lease_locked();
+    if (parsed.enabled && param_types_ok) {
+        g_lease_expired = false;
+        g_lease_warned = false;
+    }
     ReleaseSRWLockExclusive(&g_lock);
     return 0;
 }
@@ -1914,7 +2816,9 @@ struct ParsedMultipliers {
     bool saw_mult_gen;
     bool saw_checksum;
     bool saw_instance_id;
-    int row_count;
+    int roster_rows;      // raw ps= row count as written (duplicates included)
+    bool saw_duplicate_row;
+    int row_count;        // unique accepted rows (first occurrence wins)
     ParsedRow rows[MAX_PLAYER_ENTRIES];
 };
 
@@ -1931,7 +2835,9 @@ static const char* parse_multipliers_file(const char* content, size_t len, Parse
 
     while (next_ipc_line(&cursor, &raw_line, &line_len)) {
         if (line_len > MAX_IPC_LINE_BYTES) return "mult_line_too_long";
-        if (has_control_bytes(raw_line, line_len)) return "control_byte_in_label";
+        size_t control_len = line_len;
+        while (control_len > 0 && raw_line[control_len - 1] == '\r') control_len--;
+        if (has_control_bytes(raw_line, control_len)) return "control_byte_in_label";
         char line[MAX_IPC_LINE_BYTES + 1];
         memcpy(line, raw_line, line_len);
         line[line_len] = '\0';
@@ -1991,6 +2897,23 @@ static const char* parse_multipliers_file(const char* content, size_t len, Parse
             // Label sanitation (L5): printable bytes only, bounded copy.
             if (has_control_bytes(p3, strlen(p3))) return "control_byte_in_label";
 
+            // NIT-10b: duplicate ps= rows for one address are not rejected with a
+            // hard error (backward compatible) but the SECOND line is unreachable
+            // for find_entry and used to be printed twice in stats.txt. Keep the
+            // first row and expose one non-latching diagnostic.
+            out->roster_rows += 1;
+            bool duplicate = false;
+            for (int i = 0; i < out->row_count; i++) {
+                if (out->rows[i].ps_addr == ps_addr) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                out->saw_duplicate_row = true;
+                continue;
+            }
+
             ParsedRow& row = out->rows[out->row_count++];
             row.ps_addr = ps_addr;
             const double clamped = clamp_mult(mult_v);
@@ -2012,11 +2935,20 @@ static const char* parse_multipliers_file(const char* content, size_t len, Parse
 }
 
 __declspec(dllexport) int CmdSyncMultipliers(void* L) {
+    ensure_instance_token_published();
     ensure_runtime_dir();
     AcquireSRWLockExclusive(&g_lock);
-    init_instance_id_locked();
-    const uint64_t my_instance = g_instance_id;
+    init_instance_token_locked();
+    const uint32_t my_token = g_instance_token_value;
     ReleaseSRWLockExclusive(&g_lock);
+
+    // LOW-13: never hand NULL to the *_l float parser (process-terminating
+    // invalid parameter in release builds).
+    if (!c_locale()) {
+        record_data_diag("locale_unavailable");
+        set_last_cmd_status("locale_unavailable");
+        return L ? 0 : -1;
+    }
 
     wchar_t path[MAX_PATH];
     if (!require_runtime_path(path, MAX_PATH, L"multipliers.cfg")) return L ? 0 : -1;
@@ -2024,7 +2956,11 @@ __declspec(dllexport) int CmdSyncMultipliers(void* L) {
     FILE* f = nullptr;
     _wfopen_s(&f, path, L"rb");
     if (!f) {
-        set_last_cmd_status("mult_open_failed");
+        // Finding 11: an unreadable/malformed multipliers file is reported as
+        // the data-class status `mult_unreadable`; it NEVER advances the round
+        // token and NEVER clears the roster/carry.
+        record_data_diag("mult_open_failed");
+        set_last_cmd_status("mult_unreadable");
         return L ? 0 : -1;
     }
 
@@ -2033,7 +2969,8 @@ __declspec(dllexport) int CmdSyncMultipliers(void* L) {
     char* content = read_ipc_file(f, MAX_IPC_FILE_BYTES, &file_len, &read_status);
     fclose(f);
     if (!content) {
-        set_last_cmd_status(read_status ? read_status : "mult_read_failed");
+        record_data_diag(read_status ? read_status : "mult_read_failed");
+        set_last_cmd_status("mult_unreadable");
         return L ? 0 : -1;
     }
 
@@ -2043,16 +2980,39 @@ __declspec(dllexport) int CmdSyncMultipliers(void* L) {
     free(content);
 
     if (parse_status) {
-        set_last_cmd_status(parse_status);
+        // Keep the specific parser detail visible in last_warn_status while the
+        // contract-level status stays `mult_unreadable` (data class, non-latching,
+        // no state change, no round-token advance).
+        record_data_diag(parse_status);
+        set_last_cmd_status("mult_unreadable");
         return L ? 0 : -1;
     }
-    if (parsed.saw_instance_id && parsed.instance_id != my_instance) {
-        set_last_cmd_status("foreign_config_instance");
+    // v1.1.3: instance_id is MANDATORY in multipliers.cfg; a missing/mismatched
+    // token is the non-latching `foreign_config_instance` and resets the
+    // effective enablement (never scale with that file).
+    if (!parsed.saw_instance_id || parsed.instance_id > 0xFFFFFFFFULL ||
+        (uint32_t)parsed.instance_id != my_token) {
+        AcquireSRWLockExclusive(&g_lock);
+        g_config.enabled = false;
+        strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "foreign_config_instance", _TRUNCATE);
+        ReleaseSRWLockExclusive(&g_lock);
         return L ? 0 : -1;
     }
-
+    // LOW-14a: a valid-but-older generation is stale (restored .bak / copy from
+    // a sync utility) and must not overwrite newer state. Non-latching; equal or
+    // higher is accepted.
+    if (parsed.saw_mult_gen) {
+        AcquireSRWLockShared(&g_lock);
+        const uint64_t last_gen = g_mult_gen;
+        ReleaseSRWLockShared(&g_lock);
+        if (parsed.mult_gen < last_gen) {
+            record_data_diag("mult_gen_stale");
+            set_last_cmd_status("mult_gen_stale");
+            return L ? 0 : -1;
+        }
+    }
     AcquireSRWLockExclusive(&g_lock);
-    init_instance_id_locked();
+    init_instance_token_locked();
     if (g_abi_latched) {
         g_config.enabled = false;
         strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "restart_required", _TRUNCATE);
@@ -2065,20 +3025,99 @@ __declspec(dllexport) int CmdSyncMultipliers(void* L) {
         ReleaseSRWLockExclusive(&g_lock);
         return L ? 0 : -1;
     }
+    // Re-check the command identity and generation under the exclusive lock (a
+    // concurrent command or a simulated process-token change may have happened
+    // between the cheap read above and here).
+    if (!parsed.saw_instance_id || parsed.instance_id > 0xFFFFFFFFULL ||
+        (uint32_t)parsed.instance_id != g_instance_token_value) {
+        g_config.enabled = false;
+        strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "foreign_config_instance", _TRUNCATE);
+        ReleaseSRWLockExclusive(&g_lock);
+        return L ? 0 : -1;
+    }
+    if (parsed.saw_mult_gen && parsed.mult_gen < g_mult_gen) {
+        record_data_diag_locked("mult_gen_stale");
+        strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "mult_gen_stale", _TRUNCATE);
+        ReleaseSRWLockExclusive(&g_lock);
+        return L ? 0 : -1;
+    }
 
-    bool reset_round = (parsed.round_token != g_round_token);
+    const bool reset_round = (parsed.round_token != g_round_token);
     if (reset_round) {
+        // Finding 11: a changed round token discards the previous round's roster
+        // entries AND all per-player carry BEFORE the new roster is applied -
+        // even when the new roster has zero rows. An old PlayerState address can
+        // therefore never keep its old multiplier or fractional remainder.
         g_round_token = parsed.round_token;
+        g_entry_count = 0;
+        memset(g_entries, 0, sizeof(g_entries));
         g_recent_head = 0;
         g_recent_count = 0;
     }
     g_sync_gen++;
     if (parsed.saw_mult_gen) g_mult_gen = parsed.mult_gen;
-    if (mult_warn) record_data_warn_locked("mult_invalid");
+    g_roster_rows = (uint64_t)parsed.roster_rows;
 
-    PlayerEntry updated[MAX_PLAYER_ENTRIES];
-    int updated_count = 0;
-    for (int i = 0; i < parsed.row_count && updated_count < MAX_PLAYER_ENTRIES; i++) {
+    // LOW-11: clamped multipliers are an IPC-file anomaly with their own
+    // consecutive counter; a clean sync clears that counter.
+    if (mult_warn) {
+        record_ipc_warn_locked("mult_invalid");
+    } else {
+        reset_ipc_warn_locked();
+    }
+    // NIT-10b: duplicate ps= rows were dropped above; expose one non-latching
+    // diagnostic (never counted toward quarantine).
+    if (parsed.saw_duplicate_row) {
+        record_data_diag_locked("mult_duplicate_row");
+    }
+
+    // HIGH-1: enabled may only become true when the parameter types were
+    // positively verified. A multipliers file must never re-arm the hook into
+    // the enabled=1 + param_types_ok=0 state (which used to latch an
+    // unrecoverable ABI fault on the first callback). The sync itself still
+    // succeeds and is acknowledged; the enable request is deferred.
+    const bool param_types_pending = parsed.enabled && !g_config.param_types_ok;
+    // Finding 06: an accepted, currently-verified roster commit is the second
+    // half of re-arming after a negative ABI re-check (the first half is the
+    // successful CmdConfigure re-check).
+    if (parsed.enabled && g_config.param_types_ok && !g_data_warn && !g_lease_expired) {
+        g_arm_pending_roster = false;
+    }
+    // Contract v1.1.3 lease: a sync never re-arms an expired lease by itself; it
+    // only refreshes the deadline for an accepted acknowledgement.
+    g_config.enabled = parsed.enabled && g_config.param_types_ok && !g_data_warn &&
+                       !g_arm_pending_roster && !g_lease_expired;
+    if (param_types_pending) {
+        record_data_diag_locked("mult_param_types_pending");
+        strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "mult_param_types_pending", _TRUNCATE);
+    } else {
+        strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "ok", _TRUNCATE);
+    }
+    refresh_lease_locked();
+
+    if (parsed.row_count == 0) {
+        // MED-13 / finding 11: a same-round empty roster (level transition,
+        // failed FindAllOf scan, ...) must not wipe the table or the accumulated
+        // carry while scaling is enabled; keep the previous roster and report a
+        // non-latching diagnostic. A changed round token was already cleared
+        // above, so its authoritative empty roster is acknowledged with
+        // roster_rows=0 and no diagnostic.
+        if (!parsed.enabled) {
+            g_entry_count = 0;
+        } else if (!reset_round) {
+            record_data_diag_locked("mult_empty_roster");
+        }
+        ReleaseSRWLockExclusive(&g_lock);
+        return 0;
+    }
+
+    // MED-13: merge by ps_addr instead of replacing the table wholesale. For an
+    // address that is still present the carry/accumulators survive the re-sync
+    // exactly as the old per-round hysteresis intended; only a genuine
+    // multiplier/size change or a new round_token resets the carry.
+    PlayerEntry merged[MAX_PLAYER_ENTRIES];
+    int merged_count = 0;
+    for (int i = 0; i < parsed.row_count && merged_count < MAX_PLAYER_ENTRIES; i++) {
         PlayerEntry e;
         memset(&e, 0, sizeof(e));
         e.ps_addr = parsed.rows[i].ps_addr;
@@ -2097,26 +3136,27 @@ __declspec(dllexport) int CmdSyncMultipliers(void* L) {
                 e.hits = prev->hits;
             }
         }
-        updated[updated_count++] = e;
+        merged[merged_count++] = e;
     }
-    if (updated_count > 0) {
-        memcpy(g_entries, updated, sizeof(PlayerEntry) * (size_t)updated_count);
+    if (merged_count > 0) {
+        memcpy(g_entries, merged, sizeof(PlayerEntry) * (size_t)merged_count);
     }
-    g_entry_count = updated_count;
-    g_config.enabled = parsed.enabled;
-    strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "ok", _TRUNCATE);
+    g_entry_count = merged_count;
     ReleaseSRWLockExclusive(&g_lock);
     return 0;
 }
 
 __declspec(dllexport) int CmdResetStats(void* L) {
     (void)L;
+    ensure_instance_token_published();
     AcquireSRWLockExclusive(&g_lock);
     g_total_events = 0;
     g_total_base = 0;
     g_total_scaled = 0;
     g_recent_head = 0;
     g_recent_count = 0;
+    g_entry_misses = 0;
+    strncpy_s(g_last_miss_status, sizeof(g_last_miss_status), "none", _TRUNCATE);
     for (int i = 0; i < g_entry_count; i++) {
         g_entries[i].carry = 0.0;
         g_entries[i].base_total = 0;
@@ -2128,19 +3168,39 @@ __declspec(dllexport) int CmdResetStats(void* L) {
     return 0;
 }
 
-// Explicitly disarm the hook from Lua. Because UE4SS's void-returning
-// RegisterProcessLocalScriptFunctionPreCallback provides no unregister API,
-// g_registered stays 1 and the ABI latch holds until process restart.
+// Explicitly disarm the hook from Lua (terminal revoke for the current session).
+// Contract v1.1.3 #8: CmdDisable clears the scaling permission AND the lease,
+// reports the `disabled` status token and NEVER latches the ABI class, so the
+// Lua revoke-recovery path (CmdReenable + a fresh config/roster sync) can re-arm
+// without a game restart. A genuine ABI fault still latches via its own path.
 __declspec(dllexport) int CmdDisable(void* L) {
     (void)L;
-    set_abi_status("disabled_by_lua", 0, true);
-    set_last_cmd_status("disabled_by_lua");
+    ensure_instance_token_published();
+    AcquireSRWLockExclusive(&g_lock);
+    g_config.enabled = false;
+    // A revoke is terminal for the current armed state: drop the verified
+    // parameter snapshot too, so a stray/stale multipliers file cannot re-arm
+    // scaling by itself. Recovery requires a successful configure (ABI recheck)
+    // AND a current roster commit, exactly like a negative ABI re-check.
+    g_config.param_types_ok = false;
+    g_arm_pending_roster = true;
+    g_lease_deadline_ms = 0;
+    g_lease_expired = false;
+    g_lease_warned = false;
+    strncpy_s(g_abi_status, sizeof(g_abi_status), "disabled_by_lua", _TRUNCATE);
+    strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "disabled", _TRUNCATE);
+    InterlockedExchange(&g_abi_ok, 0);
+    ReleaseSRWLockExclusive(&g_lock);
     return 0;
 }
 
-// M6: clear a data-class quarantine latch. Never clears an ABI-class latch
-// (that one needs a process restart because the callback cannot be unregistered).
+// M6 / contract v1.1.3 #9: clear a data-class quarantine latch. Never clears an
+// ABI-class latch (that one needs a process restart because the callback cannot
+// be unregistered). Always leaves the hook DISARMED: Lua must resend a fresh
+// config + roster, and a change in `reenable_count` is its full-invalidation
+// signal. Reports restart_required=0 / restart_kind=none / reenabled.
 __declspec(dllexport) int CmdReenable(void* L) {
+    ensure_instance_token_published();
     AcquireSRWLockExclusive(&g_lock);
     if (g_abi_latched) {
         strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "abi_latched", _TRUNCATE);
@@ -2150,10 +3210,40 @@ __declspec(dllexport) int CmdReenable(void* L) {
     g_data_warn = false;
     g_warn_count = 0;
     g_consec_warn = 0;
+    g_ipc_consec_warn = 0;
+    g_config.enabled = false;
+    g_reenable_count += 1;
     strncpy_s(g_last_warn_status, sizeof(g_last_warn_status), "none", _TRUNCATE);
     strncpy_s(g_last_cmd_status, sizeof(g_last_cmd_status), "reenabled", _TRUNCATE);
     ReleaseSRWLockExclusive(&g_lock);
     return 0;
+}
+
+// Contract v1.1.3 #12: atomically replace <instance>\status.txt with
+// <instance>\status.stage (MoveFileExW REPLACE_EXISTING|WRITE_THROUGH, up to 3
+// attempts). Report the result separately from scoring IPC acknowledgements.
+__declspec(dllexport) int CmdCommitStatus(void* L) {
+    ensure_instance_token_published();
+    ensure_runtime_dir();
+    wchar_t stage_path[MAX_PATH];
+    wchar_t final_path[MAX_PATH];
+    if (!make_runtime_path(stage_path, MAX_PATH, L"status.stage") ||
+        !make_runtime_path(final_path, MAX_PATH, L"status.txt")) {
+        InterlockedExchange(&g_last_status_commit, -1);
+        return L ? 0 : -1;
+    }
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (MoveFileExW(stage_path, final_path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            InterlockedExchange(&g_last_status_commit, 1);
+            return 0;
+        }
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) break;
+        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
+        Sleep((DWORD)(attempt + 1));
+    }
+    InterlockedExchange(&g_last_status_commit, -1);
+    return L ? 0 : -1;
 }
 
 // Atomic stats write with a per-process temp file, then a retried rename (M9a).
@@ -2170,13 +3260,18 @@ static bool replace_stats_file(const wchar_t* tmp_path, const wchar_t* final_pat
 }
 
 // Emits one stats line, keeping the same FNV-1a-over-trimmed-lines checksum the
-// Lua side validates. Formatting is truncation-safe (M14).
+// Lua side validates. Formatting is truncation-safe (M14); LOW-13: never pass a
+// NULL locale into the CRT (non-_l fallback keeps stats writable without
+// terminating the game process).
 static void emit_stats_line(FILE* f, uint32_t* hash, bool* write_ok, const char* format, ...) {
     if (!*write_ok || !f || !hash) return;
     char line[512];
+    _locale_t loc = c_locale();
     va_list args;
     va_start(args, format);
-    int written = _vsnprintf_s_l(line, sizeof(line), _TRUNCATE, format, c_locale(), args);
+    int written = loc
+        ? _vsnprintf_s_l(line, sizeof(line), _TRUNCATE, format, loc, args)
+        : _vsnprintf_s(line, sizeof(line), _TRUNCATE, format, args);
     va_end(args);
     const size_t len = (written < 0) ? strlen(line) : (size_t)written;
     *hash = fnv1a_32_line(*hash, line, len);
@@ -2186,7 +3281,14 @@ static void emit_stats_line(FILE* f, uint32_t* hash, bool* write_ok, const char*
 }
 
 __declspec(dllexport) int CmdWriteStats(void* L) {
+    ensure_instance_token_published();
     ensure_runtime_dir();
+    // LOW-9: every other export initializes the process instance token under the
+    // lock; writing stats first (foreign caller / future reordering) must not
+    // publish instance_id=0 and poison the ack protocol.
+    AcquireSRWLockExclusive(&g_lock);
+    init_instance_token_locked();
+    ReleaseSRWLockExclusive(&g_lock);
 
     wchar_t path[MAX_PATH];
     wchar_t tmp_path[MAX_PATH];
@@ -2209,15 +3311,19 @@ __declspec(dllexport) int CmdWriteStats(void* L) {
         bool enabled;
         bool game_thread_guard;
         bool param_types_ok;
+        bool lease_expired;
         int32_t param_size_ps;
         int32_t param_size_pts;
         int64_t warn_count;
+        int64_t reenable_count;
+        int64_t match_epoch;
         int32_t consec_warn;
         char abi_status[64];
         char last_cmd_status[64];
         char last_warn_status[64];
         char ue4ss_version[64];
-        uint64_t instance_id;
+        char instance_token[9];
+        uint64_t hunter_fn;
         uint64_t stats_seq;
         uint64_t config_gen;
         uint64_t mult_gen;
@@ -2226,6 +3332,9 @@ __declspec(dllexport) int CmdWriteStats(void* L) {
         int64_t total_events;
         int64_t total_base;
         int64_t total_scaled;
+        int64_t entry_misses;
+        char last_miss_status[64];
+        uint64_t roster_rows;
         int entry_count;
         PlayerEntry entries[MAX_PLAYER_ENTRIES];
         int recent_count;
@@ -2251,15 +3360,22 @@ __declspec(dllexport) int CmdWriteStats(void* L) {
     snap->enabled = g_config.enabled;
     snap->game_thread_guard = (g_is_in_game_thread != nullptr);
     snap->param_types_ok = g_config.param_types_ok;
+    snap->lease_expired = g_lease_expired;
     snap->param_size_ps = g_param_size_ps;
     snap->param_size_pts = g_param_size_pts;
     snap->warn_count = g_warn_count;
+    // Findings 10 / 37: additive counters (lifetime semantics, like
+    // target_matches; they are never reset by CmdResetStats).
+    snap->reenable_count = g_reenable_count;
+    snap->match_epoch = g_match_epoch;
     snap->consec_warn = g_consec_warn;
     strncpy_s(snap->abi_status, sizeof(snap->abi_status), g_abi_status, _TRUNCATE);
     strncpy_s(snap->last_cmd_status, sizeof(snap->last_cmd_status), g_last_cmd_status, _TRUNCATE);
     strncpy_s(snap->last_warn_status, sizeof(snap->last_warn_status), g_last_warn_status, _TRUNCATE);
     strncpy_s(snap->ue4ss_version, sizeof(snap->ue4ss_version), g_ue4ss_version, _TRUNCATE);
-    snap->instance_id = g_instance_id;
+    strncpy_s(snap->instance_token, sizeof(snap->instance_token),
+              g_instance_token[0] ? g_instance_token : "00000000", _TRUNCATE);
+    snap->hunter_fn = g_config.hunter_fn;
     snap->stats_seq = g_stats_seq + 1;
     snap->config_gen = g_config.config_gen;
     snap->mult_gen = g_mult_gen;
@@ -2268,6 +3384,9 @@ __declspec(dllexport) int CmdWriteStats(void* L) {
     snap->total_events = g_total_events;
     snap->total_base = g_total_base;
     snap->total_scaled = g_total_scaled;
+    snap->entry_misses = g_entry_misses;
+    strncpy_s(snap->last_miss_status, sizeof(snap->last_miss_status), g_last_miss_status, _TRUNCATE);
+    snap->roster_rows = g_roster_rows;
     snap->entry_count = g_entry_count;
     if (g_entry_count > 0) {
         memcpy(snap->entries, g_entries, sizeof(PlayerEntry) * (size_t)g_entry_count);
@@ -2291,11 +3410,19 @@ __declspec(dllexport) int CmdWriteStats(void* L) {
     bool write_ok = true;
     const char* restart_kind = snap->abi_latched ? "abi" : (snap->data_warn ? "data" : "none");
 
-    emit_stats_line(f, &hash, &write_ok, "instance_id=%llX", (unsigned long long)snap->instance_id);
+    emit_stats_line(f, &hash, &write_ok, "instance_id=%s", snap->instance_token);
+    // LOW-1: the mod version is part of every artifact (additive field; the
+    // single source of truth is SIZESCORE_MOD_VERSION from build.bat).
+    emit_stats_line(f, &hash, &write_ok, "version=%s", kModVersion);
+    emit_stats_line(f, &hash, &write_ok, "hunter_fn=%llX", (unsigned long long)snap->hunter_fn);
     emit_stats_line(f, &hash, &write_ok, "stats_seq=%llu", (unsigned long long)snap->stats_seq);
     emit_stats_line(f, &hash, &write_ok, "config_gen=%llu", (unsigned long long)snap->config_gen);
     emit_stats_line(f, &hash, &write_ok, "mult_gen=%llu", (unsigned long long)snap->mult_gen);
     emit_stats_line(f, &hash, &write_ok, "last_cmd_status=%s", snap->last_cmd_status);
+    const LONG status_commit = InterlockedCompareExchange(&g_last_status_commit, 0, 0);
+    emit_stats_line(f, &hash, &write_ok, "last_status_commit=%s",
+                    status_commit > 0 ? "status_commit_ok" :
+                    status_commit < 0 ? "status_commit_failed" : "none");
     emit_stats_line(f, &hash, &write_ok, "hook_registered=%ld", snap->registered);
     emit_stats_line(f, &hash, &write_ok, "abi_ok=%ld", snap->abi_ok);
     emit_stats_line(f, &hash, &write_ok, "abi_errors=%ld", snap->abi_errors);
@@ -2318,12 +3445,24 @@ __declspec(dllexport) int CmdWriteStats(void* L) {
     emit_stats_line(f, &hash, &write_ok, "param_sizes=%d,%d", snap->param_size_ps, snap->param_size_pts);
     emit_stats_line(f, &hash, &write_ok, "target_matches=%ld", snap->target_matches);
     emit_stats_line(f, &hash, &write_ok, "target_skips=%ld", snap->target_skips);
+    // Finding 37: match_epoch increments whenever the hooked frame's ctx UObject
+    // pointer changes (context/world/pawn change); target_matches keeps its
+    // existing lifetime semantics.
+    emit_stats_line(f, &hash, &write_ok, "match_epoch=%lld", (long long)snap->match_epoch);
+    // Finding 10: CmdReenable counter; a change is Lua's full-invalidation signal.
+    emit_stats_line(f, &hash, &write_ok, "reenable_count=%lld", (long long)snap->reenable_count);
+    // Contract v1.1.3 lease observability.
+    emit_stats_line(f, &hash, &write_ok, "lease_expired=%d", snap->lease_expired ? 1 : 0);
     emit_stats_line(f, &hash, &write_ok, "last_skip_status=%s", skip_code_to_name(snap->last_skip_code));
     emit_stats_line(f, &hash, &write_ok, "warn_count=%lld", (long long)snap->warn_count);
     emit_stats_line(f, &hash, &write_ok, "last_warn_status=%s", snap->last_warn_status);
+    // MED-14: "player in frame, no roster row" used to be invisible.
+    emit_stats_line(f, &hash, &write_ok, "entry_misses=%lld", (long long)snap->entry_misses);
+    emit_stats_line(f, &hash, &write_ok, "last_miss_status=%s", snap->last_miss_status);
     emit_stats_line(f, &hash, &write_ok, "total_events=%lld", (long long)snap->total_events);
     emit_stats_line(f, &hash, &write_ok, "total_base=%lld", (long long)snap->total_base);
     emit_stats_line(f, &hash, &write_ok, "total_scaled=%lld", (long long)snap->total_scaled);
+    emit_stats_line(f, &hash, &write_ok, "roster_rows=%llu", (unsigned long long)snap->roster_rows);
     emit_stats_line(f, &hash, &write_ok, "entries=%d", snap->entry_count);
 
     for (int i = 0; i < snap->entry_count; i++) {
@@ -2376,6 +3515,9 @@ __declspec(dllexport) int CmdWriteStats(void* L) {
     if (snap->stats_seq > g_stats_seq) {
         g_stats_seq = snap->stats_seq;
     }
+    // Contract v1.1.3 lease: every accepted CmdWriteStats refreshes the armed
+    // lifetime (the snapshot above already captured the pre-refresh flag).
+    refresh_lease_locked();
     ReleaseSRWLockExclusive(&g_lock);
 
     free(snap);
@@ -2408,7 +3550,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             }
         }
         const size_t root_len = wcslen(path);
-        const size_t worst_suffix = wcslen(L"\\runtime\\stats.4294967295.tmp");
+        // Worst case suffix: "\runtime\i_12345678\stats.4294967295.tmp".
+        const size_t worst_suffix = wcslen(L"\\runtime\\i_12345678\\stats.4294967295.tmp");
         if (root_len + worst_suffix + 1 >= MAX_PATH) {
             g_path_ok = false;
             strncpy_s(g_abi_status, sizeof(g_abi_status), "path_too_long", _TRUNCATE);
@@ -2416,16 +3559,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
             return TRUE;
         }
         wcsncpy_s(g_mod_root, MAX_PATH, path, _TRUNCATE);
-        wchar_t rt_dir[MAX_PATH] = {0};
-        if (!make_runtime_path(rt_dir, MAX_PATH, L"")) {
-            g_path_ok = false;
-            strncpy_s(g_abi_status, sizeof(g_abi_status), "path_too_long", _TRUNCATE);
-            InterlockedExchange(&g_abi_ok, 0);
-            return TRUE;
-        }
-        size_t rlen = wcslen(rt_dir);
-        if (rlen > 0 && rt_dir[rlen - 1] == L'\\') rt_dir[rlen - 1] = L'\0';
-        if (rt_dir[0] != L'\0') CreateDirectoryW(rt_dir, nullptr);
+        // Derive the token and create its directory. CmdGetInstanceId publishes
+        // the identity to the shared CRT environment outside the loader lock.
+        init_instance_token_locked();
+        ensure_runtime_dir();
     }
     return TRUE;
 }

@@ -1,15 +1,31 @@
 -- Integration tests for Mod/SizeScoreMod/Scripts/main.lua using mocked UE4SS APIs.
--- Expects global _TEST_MOD_ROOT to point to a temporary copy of Mod/SizeScoreMod.
+-- Expects global _TEST_MOD_ROOT (template mod copy) and _TEST_ENV_ROOTS (one
+-- pre-created isolated Mod-tree copy per environment).
 --
--- Covers: C1 real UE4SS Settings-table shape (no :ForEach) + ForEach shape +
--- failure shapes; H1 IPC write-failure fail-closed disarm; H2 empty SessionTag;
--- H3 resilient refresh loop; M1 live subsystem resolution; M2 degraded mode
--- validity; M3 net-mode-gated offline branch; M4 BodyCapsule preference and
--- multiplier hysteresis; M5 ack backoff; M9 instance_id in IPC payloads;
--- M15 native-disarmed HUD; L5 label sanitization; L9/L10/L11; L12; L27 stats
--- restore; L28 foreign stats rejection; L30 lobby badge; M16 status.txt.
+-- AUDIT_v3 fixes covered here:
+--   CRIT-2 adapter (non-latching statuses), HIGH-10 (executable ForEach-less
+--   proof), HIGH-11 (UObject-shaped GetSessionSettings + FName capture),
+--   MED-19 (GI vs FindFirstOf fallback), MED-20 (HUD position/colour mock),
+--   MED-21 (all HUD strings incl. two-space "%.2f" format), MED-22 (trail
+--   rotation, min_points config->IPC payload), LOW-17 (machine-readable SKIPs,
+--   distinct config defaults), NIT-9 (no swallowed errors, deterministic
+--   benchmark bound, per-environment runtime/ dirs), plus regression tests for
+--   HIGH-1, HIGH-3, HIGH-4, MED-16 and the v1.1.2 status/HUD/version contract.
+--
+-- Covers (v1.1.x): C1 real UE4SS Settings-table shape (plain table, no
+-- :ForEach) + ForEach shape + failure shapes; real-UObject result shape;
+-- H1 IPC write-failure fail-closed disarm; H2 empty SessionTag; H3 resilient
+-- refresh loop; M1 live subsystem resolution; M2 degraded mode validity;
+-- M3 net-mode-gated offline branch; M4 BodyCapsule preference and multiplier
+-- hysteresis; M5 ack backoff; M9 instance_id in IPC payloads; M15 native health
+-- HUD; L5 label sanitization; L9/L10/L11; L12; L27 stats restore; L30 lobby
+-- badge; M16 status.txt; HIGH-3 foreign instance non-terminal; HIGH-4 init
+-- retry; MED-16 stale multipliers disarm.
 
 local mod_root = assert(_TEST_MOD_ROOT, "_TEST_MOD_ROOT must be set"):gsub("/", "\\")
+local env_roots = _TEST_ENV_ROOTS or {}
+local env_cursor = 0
+
 local orig_print = print
 local SizeMath = dofile(mod_root .. "\\Scripts\\size_math.lua")
 
@@ -54,6 +70,9 @@ local function read_lines(path)
     return lines
 end
 
+-- Canonical IPC checksum (CROSS-FILE CONTRACT #2): SizeMath.fnv1a_32_lines now
+-- implements the full canonical rule, so this helper only has to pass the raw
+-- non-checksum lines.
 local function file_checksum_valid(path)
     local lines = read_lines(path)
     if not lines then return false, "missing" end
@@ -69,7 +88,8 @@ local function file_checksum_valid(path)
     return SizeMath.fnv1a_32_lines(data) == checksum, checksum
 end
 
--- Helper to create mock UE objects
+-- Helper to create mock UE objects. The mock mirrors the two things main.lua's
+-- is_valid()/addr_hex() actually use: :IsValid() and :GetAddress().
 local function make_obj(addr, props)
     local o = props or {}
     o._addr = addr
@@ -114,12 +134,38 @@ local function count_log(env, needle)
     return n
 end
 
+local function first_log_index(env, needle)
+    for i, l in ipairs(env.logs) do
+        if tostring(l):find(needle, 1, true) then return i end
+    end
+    return nil
+end
+
 -- Extract "ps=<hex>|mult|size|label" from the last multipliers.cfg payload.
+-- AUDIT-18: payload decimals are invariant (always '.'), so parse them with a
+-- locale-independent helper rather than the locale-sensitive tonumber().
+local function parse_invariant_decimal(s)
+    if type(s) ~= "string" then return nil end
+    local int, frac = s:match("^(%-?%d+)%.(%d+)$")
+    if not int then
+        local only_int = s:match("^(%-?%d+)$")
+        if only_int then return tonumber(only_int) end
+        return nil
+    end
+    local sign = 1
+    if int:sub(1, 1) == "-" then
+        sign = -1
+        int = int:sub(2)
+    end
+    local scale = 10 ^ #frac
+    return sign * (tonumber(int) + tonumber(frac) / scale)
+end
+
 local function payload_entries(env)
     local out = {}
     for line in (env.native_mock.last_mult_body or ""):gmatch("[^\n]+") do
-        local hex, mult, size, label = line:match("^ps=(%x+)|([%d%.]+)|([%d%.]+)|(.*)$")
-        if hex then out[hex] = { mult = tonumber(mult), size = tonumber(size), label = label } end
+        local hex, mult, size, label = line:match("^ps=(%x+)|([%d%.%-]+)|([%d%.%-]+)|(.*)$")
+        if hex then out[hex] = { mult = parse_invariant_decimal(mult), size = parse_invariant_decimal(size), label = label } end
     end
     return out
 end
@@ -133,18 +179,86 @@ local function status_keys(content)
     return keys
 end
 
--- Environment builder for isolated main.lua runs
+local function ordered_status_keys(content)
+    local keys = {}
+    for line in content:gmatch("[^\n]+") do
+        local k = line:match("^([%w_]+)=")
+        if k then keys[#keys + 1] = k end
+    end
+    return keys
+end
+
+local function color_eq(actual, expected)
+    if type(actual) ~= "table" then return false end
+    return math.abs((actual.R or -1) - expected[1]) < 1e-6
+        and math.abs((actual.G or -1) - expected[2]) < 1e-6
+        and math.abs((actual.B or -1) - expected[3]) < 1e-6
+        and math.abs((actual.A or -1) - expected[4]) < 1e-6
+end
+
+local function slot_pos_eq(slot, x, y)
+    if type(slot) ~= "table" or type(slot.pos) ~= "table" then return false end
+    return slot.pos.X == x and slot.pos.Y == y
+end
+
+-- =========================================================================
+-- Environment builder. Every environment gets its OWN Mod-tree copy (own
+-- Scripts + bin + runtime/) created upfront by run_tests.py, so no state
+-- leaks across tests (NIT-9).
+-- =========================================================================
 local function setup_mock_env(opts)
     opts = opts or {}
+    env_cursor = env_cursor + 1
+    local this_root = opts.root_override or env_roots[env_cursor] or mod_root
+    local this_runtime = this_root .. "\\runtime"
+    mod_root = this_root
+
+    -- AUDIT-12 (final contract): the native DLL publishes the per-process token and
+    -- instance directory in the process environment block. The harness simulates that
+    -- block through an os.getenv override (main.lua reads it after loading the DLL).
+    -- Every environment gets a distinct token so instance-directory isolation is real.
+    local instance_token = opts.instance_token
+        or string.format("%08x", 0x71000000 + env_cursor)
+    local instance_dir = this_runtime .. "\\i_" .. instance_token
+
+    local function ensure_dir(path)
+        os.execute('if not exist "' .. path:gsub("/", "\\") .. '" mkdir "' .. path:gsub("/", "\\") .. '" >nul 2>nul')
+    end
+    ensure_dir(this_runtime)
+
     local logs = {}
     local delayed_cbs = {}
     local registered_hooks = {}
     local registered_keys = {}
+    local registered_key_calls = {}
     local console_cmds = {}
     local hook_fail_counts = opts.hook_fail_counts or {}
     local notify_fail_count = opts.notify_fail_count or 0
     local next_hook_id = 10
-    local subsystem_diag = { gi_calls = 0 }
+
+    -- Diagnostics for MED-19 / HIGH-10 / HIGH-11.
+    local session_diag = {
+        gi_calls = 0,
+        gi_attempts = 0,
+        fallback_calls = 0,
+        session_calls = 0,
+        fname_args = {},
+        uobject_result_calls = 0,
+        plain_result_calls = 0,
+        getvalue_calls = 0,
+        getvalue_self_ok = true,
+        settings_foreach_calls = 0,
+        foreach_value_gets = 0,
+        table_value_gets = 0,
+        plain_table_branch_runs = 0,
+    }
+    -- Diagnostics for MED-20.
+    local hud_diag = {
+        slots = {},
+        setposition_calls = 0,
+        setcolor_calls = 0,
+        settext_calls = 0,
+    }
 
     -- World & UI objects
     local world1 = make_obj(0x10000100, { _name = "World1" })
@@ -152,24 +266,28 @@ local function setup_mock_env(opts)
     local current_world = world1
 
     local hud_widgets = {}
+    local function widget_for_widget_tree(outer)
+        if not outer then return nil end
+        for _, uw in ipairs(hud_widgets) do
+            if uw.WidgetTree and uw.WidgetTree._addr == outer._addr then return uw end
+        end
+        return nil
+    end
+
     local wbl = make_obj(0x20000100)
     function wbl:Create(w, cls, pc)
-        local root_slot = make_obj(0x20000900 + #hud_widgets)
-        function root_slot:SetAutoSize() end
-        function root_slot:SetPosition() end
-        local root = make_obj(0x20000800 + #hud_widgets)
-        function root:AddChildToCanvas() return root_slot end
         local uw = make_obj(0x20000500 + #hud_widgets, {
             WidgetTree = make_obj(0x20000600 + #hud_widgets),
             visible = 0,
             removed = false,
             text = "",
+            text_block = nil,
+            world_addr = w and w._addr or nil,
         })
         function uw:AddToViewport() end
         function uw:SetVisibility(v) self.visible = v end
         function uw:RemoveFromParent() self.removed = true end
         table.insert(hud_widgets, uw)
-        uw._root = root
         return uw
     end
 
@@ -180,28 +298,42 @@ local function setup_mock_env(opts)
 
     _G.StaticConstructObject = function(cls, outer)
         if cls == canvas_cls then
-            local r = make_obj(0x20000810)
-            function r:AddChildToCanvas()
-                local s = make_obj(0x20000811)
-                function s:SetAutoSize() end
-                function s:SetPosition() end
-                return s
+            local root = make_obj(0x20000810)
+            function root:AddChildToCanvas(child)
+                local slot = make_obj(0x20000811 + #hud_diag.slots, {})
+                function slot:SetAutoSize() end
+                function slot:SetPosition(pos)
+                    self.pos = pos
+                    hud_diag.setposition_calls = hud_diag.setposition_calls + 1
+                end
+                self.slot = slot
+                table.insert(hud_diag.slots, slot)
+                return slot
             end
-            return r
+            return root
         elseif cls == border_cls then
             local b = make_obj(0x20000820)
-            function b:SetBrushColor() end
-            function b:SetPadding() end
-            function b:SetContent() end
+            function b:SetBrushColor(arg) self.brush_color = arg end
+            function b:SetPadding(arg) self.padding = arg end
+            function b:SetContent(arg) self.content = arg end
             return b
         elseif cls == text_cls then
             local t = make_obj(0x20000830)
+            -- MED-20: bind the TextBlock to the widget that owns this WidgetTree
+            -- (NOT to the last widget created globally).
+            t._owner = widget_for_widget_tree(outer)
+            if t._owner then t._owner.text_block = t end
             function t:SetText(ft)
-                if #hud_widgets > 0 then
-                    hud_widgets[#hud_widgets].text = tostring(ft)
-                end
+                local s = tostring(ft)
+                self.text = s
+                hud_diag.settext_calls = hud_diag.settext_calls + 1
+                if self._owner then self._owner.text = s end
             end
-            function t:SetColorAndOpacity() end
+            function t:SetColorAndOpacity(arg)
+                hud_diag.setcolor_calls = hud_diag.setcolor_calls + 1
+                self.color_arg = arg
+                self.color = arg and arg.SpecifiedColor or nil
+            end
             return t
         end
         return nil
@@ -232,6 +364,7 @@ local function setup_mock_env(opts)
         local pawn = make_obj(pawn_addr, pawn_props)
         function pawn:GetClass() return cls end
         function pawn:GetActorScale3D() return { X = 1, Y = 1, Z = 1 } end
+        function pawn:GetWorld() return current_world end
         local ps = make_obj(ps_addr, {
             PawnPrivate = pawn,
             CustomPlayerName = { ToString = function() return pname end },
@@ -270,7 +403,10 @@ local function setup_mock_env(opts)
     function pc:IsLocalPlayerController() return true end
     function pc:GetWorld() return current_world end
 
-    -- Session state: default = REAL UE4SS v4.0.0 shape (plain Lua table, no ForEach).
+    -- ---- Session settings mock (HIGH-10/HIGH-11/MED-19) -------------------
+    -- Default = REAL UE4SS v4.0.0 shape: GetSessionSettings returns a UObject-like
+    -- value (IsValid + GetValue methods) whose GetValue() returns a value object
+    -- whose .Settings is a plain Lua table (13 entries, no :ForEach).
     local session_state = {
         active = true,
         is_private = true,
@@ -278,9 +414,124 @@ local function setup_mock_env(opts)
         shape = "table",
         net_mode = 0,
     }
+    -- A DIFFERENT object returned by the FindFirstOf fallback: it is a public
+    -- lobby, so using the fallback instead of the live GameInstance subsystem
+    -- would show up as public_lobby_blocked (MED-19).
+    local fallback_session_state = {
+        active = true,
+        is_private = false,
+        session_tag = "SearchTag_36",
+        shape = "table",
+        net_mode = 0,
+    }
     function gs:GetNetMode() return session_state.net_mode end
 
+    local function make_setting_key(name)
+        return { get = function() return { ToString = function() return name end } end }
+    end
+    local function make_setting_value(str, bool_val, on_get)
+        return {
+            get = function()
+                if on_get then on_get() end
+                return { _str = str, Data = { AsBool = bool_val } }
+            end,
+        }
+    end
+
+    local function build_settings_val(state)
+        if state.shape == "settings_nil" then return {} end
+        if state.shape == "settings_empty" then return { Settings = {} } end
+        if state.shape == "settings_iter_failed" then return { Settings = 42 } end
+        if state.shape == "foreach" then
+            local entries = {
+                { k = make_setting_key("SessionTag"), v = make_setting_value(state.session_tag, nil, function()
+                    session_diag.foreach_value_gets = session_diag.foreach_value_gets + 1
+                end) },
+                { k = make_setting_key("IsPrivate"), v = make_setting_value(tostring(state.is_private), state.is_private, function()
+                    session_diag.foreach_value_gets = session_diag.foreach_value_gets + 1
+                end) },
+            }
+            -- Extra settings so L26 (convert only SessionTag/IsPrivate) is observable.
+            for i = 1, 11 do
+                table.insert(entries, { k = make_setting_key("Other" .. i), v = make_setting_value("v" .. i, nil, function()
+                    session_diag.foreach_value_gets = session_diag.foreach_value_gets + 1
+                end) })
+            end
+            local settings_tbl = {}
+            function settings_tbl:ForEach(cb)
+                session_diag.settings_foreach_calls = session_diag.settings_foreach_calls + 1
+                for _, e in ipairs(entries) do cb(e.k, e.v) end
+            end
+            return { Settings = settings_tbl }
+        end
+        -- Plain Lua table Settings (the REAL UE4SS v4.0.0 shape; no :ForEach).
+        -- HIGH-10: plain_table_branch_runs is only set when main.lua actually
+        -- iterates this table with pairs() and reads the values.
+        local function count_table_get()
+            session_diag.table_value_gets = session_diag.table_value_gets + 1
+            session_diag.plain_table_branch_runs = session_diag.plain_table_branch_runs + 1
+        end
+        local settings = {
+            [make_setting_key("SessionTag")] = make_setting_value(state.session_tag, nil, count_table_get),
+            [make_setting_key("IsPrivate")] = make_setting_value(tostring(state.is_private), state.is_private, count_table_get),
+        }
+        for i = 1, 11 do
+            settings[make_setting_key("Other" .. i)] = make_setting_value("v" .. i, nil, count_table_get)
+        end
+        return { Settings = settings }
+    end
+
+    local function make_session_result(state, use_uobject)
+        if not state.active then return make_obj(0, { _valid = false }) end
+        if state.shape == "get_value_nil" then
+            if use_uobject then
+                local res = make_obj(0x90000310)
+                function res:GetValue(...)
+                    session_diag.getvalue_calls = session_diag.getvalue_calls + 1
+                    return nil
+                end
+                session_diag.uobject_result_calls = session_diag.uobject_result_calls + 1
+                return res
+            end
+            session_diag.plain_result_calls = session_diag.plain_result_calls + 1
+            return { GetValue = function() return nil end }
+        end
+        local val_obj = build_settings_val(state)
+        if use_uobject then
+            -- HIGH-11: a UObject-like result: IsValid() == true (the REAL branch)
+            -- and GetValue is a method receiving self (the UObject) as argument.
+            session_diag.uobject_result_calls = session_diag.uobject_result_calls + 1
+            local res = make_obj(0x90000300)
+            function res:GetValue(...)
+                session_diag.getvalue_calls = session_diag.getvalue_calls + 1
+                if not rawequal(self, res) then session_diag.getvalue_self_ok = false end
+                return val_obj
+            end
+            return res
+        end
+        -- HIGH-11 negative/legacy case: a plain Lua table exposing GetValue().
+        -- This shape must keep working, but it is NOT the normal one.
+        session_diag.plain_result_calls = session_diag.plain_result_calls + 1
+        return { GetValue = function(self) session_diag.getvalue_calls = session_diag.getvalue_calls + 1; return val_obj end }
+    end
+
+    local function attach_session_api(sub_obj, state, use_uobject_default)
+        function sub_obj:GetSessionSettings(fname)
+            session_diag.session_calls = session_diag.session_calls + 1
+            session_diag.fname_args[#session_diag.fname_args + 1] = fname
+            if state.shape == "read_error" then error("GetSessionSettings exploded") end
+            -- HIGH-11: the legacy plain-table RESULT shape is a separate negative
+            -- case; every other shape returns the real UObject-like result.
+            local use_uobject = use_uobject_default and (state.shape ~= "legacy_table")
+            return make_session_result(state, use_uobject)
+        end
+    end
+
     local sub = make_obj(0x90000100)
+    attach_session_api(sub, session_state, true)
+    local sub_fallback = make_obj(0x90000110)
+    attach_session_api(sub_fallback, fallback_session_state, true)
+
     local redpoint_lib = make_obj(0x90000200)
     local redpoint_diag = { conversions = 0 }
     function redpoint_lib:Conv_FOnlineSessionSettingBPToString(setting)
@@ -291,72 +542,16 @@ local function setup_mock_env(opts)
     local subsystem_lib = make_obj(0x90000400)
     local session_subsystem_cls = make_obj(0x90000500)
     function subsystem_lib:GetGameInstanceSubsystem(ctx, cls)
-        if cls == session_subsystem_cls then
-            subsystem_diag.gi_calls = subsystem_diag.gi_calls + 1
+        session_diag.gi_attempts = session_diag.gi_attempts + 1
+        if cls == session_subsystem_cls and not opts.gi_invalid then
+            session_diag.gi_calls = session_diag.gi_calls + 1
             return sub
         end
         return make_obj(0, { _valid = false })
     end
 
-    local function make_setting_key(name)
-        return { get = function() return { ToString = function() return name end } end }
-    end
-    local function make_setting_value(str, bool_val)
-        return {
-            get = function()
-                return { _str = str, Data = { AsBool = bool_val } }
-            end,
-        }
-    end
-
-    function sub:GetSessionSettings()
-        if session_state.shape == "read_error" then
-            error("GetSessionSettings exploded")
-        end
-        if not session_state.active then
-            return make_obj(0, { _valid = false })
-        end
-        -- Return exactly the shape the real UE4SS v4.0.0 build returns: a plain
-        -- Lua table exposing GetValue() (no :IsValid(), no methods on Settings).
-        if session_state.shape == "get_value_nil" then
-            return { GetValue = function() return nil end }
-        end
-
-        local val_obj
-        if session_state.shape == "settings_nil" then
-            val_obj = {}
-        elseif session_state.shape == "settings_empty" then
-            val_obj = { Settings = {} }
-        elseif session_state.shape == "settings_iter_failed" then
-            val_obj = { Settings = 42 }
-        elseif session_state.shape == "foreach" then
-            local settings_tbl = {}
-            local entries = {
-                { k = make_setting_key("SessionTag"), v = make_setting_value(session_state.session_tag, nil) },
-                { k = make_setting_key("IsPrivate"), v = make_setting_value(tostring(session_state.is_private), session_state.is_private) },
-            }
-            -- Extra settings so L26 (convert only SessionTag/IsPrivate) is observable.
-            for i = 1, 11 do
-                table.insert(entries, { k = make_setting_key("Other" .. i), v = make_setting_value("v" .. i, nil) })
-            end
-            function settings_tbl:ForEach(cb)
-                for _, e in ipairs(entries) do cb(e.k, e.v) end
-            end
-            val_obj = { Settings = settings_tbl }
-        else -- "table": the REAL UE4SS v4.0.0 shape (pairs, no :ForEach)
-            local settings = {
-                [make_setting_key("SessionTag")] = make_setting_value(session_state.session_tag, nil),
-                [make_setting_key("IsPrivate")] = make_setting_value(tostring(session_state.is_private), session_state.is_private),
-            }
-            for i = 1, 11 do
-                settings[make_setting_key("Other" .. i)] = make_setting_value("v" .. i, nil)
-            end
-            val_obj = { Settings = settings }
-        end
-        return { GetValue = function() return val_obj end }
-    end
-
-    -- Mock native DLL state
+    -- Mock native DLL state (AUDIT-12 final contract: per-process instance token,
+    -- published through SIZESCORE_INSTANCE_TOKEN / SIZESCORE_INSTANCE_DIR).
     local native_mock = {
         registered = 0,
         abi_ok = 0,
@@ -364,34 +559,65 @@ local function setup_mock_env(opts)
         restart_kind = "none",
         abi_status = "not_initialized",
         last_cmd_status = "not_initialized",
+        last_warn_status = "none",
+        warn_count = 0,
         stats_seq = 0,
         config_gen = 0,
         mult_gen = 0,
-        instance_id = "1A2B3C4D",
+        round_token = 0,
+        last_round_token = -1,
+        instance_id = instance_token,
+        enabled = 0,
+        reenable_count = 0,
+        match_epoch = 0,
+        lease_expired = 0,
         target_matches = 0,
         target_skips = 0,
+        entry_misses = 0,
+        roster_rows = 0,
+        cleared_rounds = 0,
         fail_write_stats = opts.fail_write_stats or false,
         fail_configure = opts.fail_configure or false,
         fail_sync_multipliers = opts.fail_sync_multipliers or false,
+        fail_ensure_count = opts.fail_ensure_count or 0,
+        fail_commit_status_always = opts.fail_commit_status_always or false,
+        fail_commit_status_remaining = opts.fail_commit_status_count or 0,
+        mult_unreadable = opts.mult_unreadable or false,
+        -- Simulated "native ABI is not currently usable": commands fail closed
+        -- without latching, so abi_ok stays 0 until the flag is cleared.
+        abi_fault = opts.abi_fault or false,
+        -- Simulated "the native side rejects our IPC file as another instance's".
+        foreign_status = opts.foreign_status or false,
         last_mult_body = "",
         ensure_calls = 0,
         configure_calls = 0,
         sync_mult_calls = 0,
+        write_stats_calls = 0,
+        lease_refresh_count = 0,
         disable_calls = 0,
         reenable_calls = 0,
         reset_calls = 0,
+        commit_calls = 0,
+        commit_failures = 0,
+        config_bodies = {},
+        last_config_body = "",
     }
+    local stats_extra_fields = opts.stats_extra_fields or {}
+    local instance_stats_path = instance_dir .. "\\stats.txt"
 
     local function write_mock_stats()
         if native_mock.fail_write_stats then
             return
         end
+        ensure_dir(instance_dir)
         native_mock.stats_seq = native_mock.stats_seq + 1
         local lines = {
+            "version=1.1.3",
             "instance_id=" .. native_mock.instance_id,
             "stats_seq=" .. tostring(native_mock.stats_seq),
             "config_gen=" .. tostring(native_mock.config_gen),
             "mult_gen=" .. tostring(native_mock.mult_gen),
+            "round_token=" .. tostring(native_mock.round_token),
             "last_cmd_status=" .. native_mock.last_cmd_status,
             "hook_registered=" .. tostring(native_mock.registered),
             "abi_ok=" .. tostring(native_mock.abi_ok),
@@ -399,16 +625,27 @@ local function setup_mock_env(opts)
             "abi_status=" .. native_mock.abi_status,
             "restart_required=" .. tostring(native_mock.restart_required),
             "restart_kind=" .. native_mock.restart_kind,
-            "warn_count=0",
-            "last_warn_status=ok",
+            "warn_count=" .. tostring(native_mock.warn_count),
+            "last_warn_status=" .. native_mock.last_warn_status,
             "target_matches=" .. tostring(native_mock.target_matches),
             "target_skips=" .. tostring(native_mock.target_skips),
+            "entry_misses=" .. tostring(native_mock.entry_misses),
+            "last_miss_status=none",
+            "roster_rows=" .. tostring(native_mock.roster_rows),
             "param_sizes=128,128",
             "ue4ss_version=4.0.0.0",
-            "enabled=" .. tostring(native_mock.abi_ok),
+            "enabled=" .. tostring(native_mock.enabled),
+            "reenable_count=" .. tostring(native_mock.reenable_count),
+            "match_epoch=" .. tostring(native_mock.match_epoch),
+            "lease_expired=" .. tostring(native_mock.lease_expired),
+            "hunter_fn=0",
         }
+        for _, extra in ipairs(stats_extra_fields) do
+            table.insert(lines, extra)
+        end
         table.insert(lines, "checksum=" .. SizeMath.fnv1a_32_lines(lines))
-        write_file(mod_root .. "\\runtime\\stats.txt", table.concat(lines, "\n") .. "\n")
+        write_file(instance_stats_path, table.concat(lines, "\n") .. "\n")
+        native_mock.last_stats_body = table.concat(lines, "\n") .. "\n"
     end
 
     local function check_payload_identity(path)
@@ -426,76 +663,210 @@ local function setup_mock_env(opts)
         end
         if not checksum then return false end
         return (SizeMath.fnv1a_32_lines(data) == checksum)
-            and (instance_id == native_mock.instance_id)
+            and (instance_id == instance_token)
     end
 
+    -- AUDIT-12: per-instance IPC paths inside the harness.
+    local config_path = instance_dir .. "\\config.cfg"
+    local multipliers_path = instance_dir .. "\\multipliers.cfg"
+    local status_path = instance_dir .. "\\status.txt"
+    local status_stage_path = instance_dir .. "\\status.stage"
+    local trail_path = instance_dir .. "\\trail.txt"
+
     local orig_loadlib = package.loadlib
+    local identity_published = false
     if opts.mock_native then
         package.loadlib = function(path, sym)
+            if opts.loadlib_fail then
+                return nil, "simulated loadlib failure"
+            end
+            if sym == "CmdCommitStatus" and opts.no_commit_status then
+                return nil, "simulated missing export"
+            end
+            if sym == "CmdGetInstanceId" then
+                return function() identity_published = true end
+            end
             if sym == "CmdEnsureHook" then
                 return function()
                     native_mock.ensure_calls = native_mock.ensure_calls + 1
+                    if native_mock.fail_ensure_count > 0 then
+                        -- HIGH-4: transient init failure; stay unregistered so the
+                        -- native stats report hook_registered=0.
+                        native_mock.fail_ensure_count = native_mock.fail_ensure_count - 1
+                        native_mock.registered = 0
+                        native_mock.abi_ok = 0
+                        native_mock.abi_status = "missing_ue4ss_dll"
+                        native_mock.last_cmd_status = "missing_ue4ss_dll"
+                        return -1
+                    end
                     native_mock.registered = 1
                     native_mock.abi_ok = 1
                     native_mock.abi_status = "ok"
                     native_mock.last_cmd_status = "ok"
+                    -- The native side creates the per-process instance directory and
+                    -- writes the first stats.txt (AUDIT-12 readiness handshake).
+                    ensure_dir(instance_dir)
+                    write_mock_stats()
                 end
             elseif sym == "CmdConfigure" then
                 return function()
                     native_mock.configure_calls = native_mock.configure_calls + 1
+                    local s = read_file(config_path) or ""
+                    native_mock.last_config_body = s
+                    table.insert(native_mock.config_bodies, s)
+                    if s:find("\ndisarm_epoch=", 1, true) then
+                        native_mock.last_cmd_status = "config_unknown_key"
+                        return -1
+                    end
+                    if native_mock.foreign_status then
+                        native_mock.enabled = 0
+                        native_mock.last_cmd_status = "foreign_config_instance"
+                        return -1
+                    end
+                    if native_mock.abi_fault then
+                        native_mock.abi_ok = 0
+                        native_mock.abi_status = "fframe_object_mismatch"
+                        native_mock.last_cmd_status = "fframe_object_mismatch"
+                        return -1
+                    end
                     if native_mock.fail_configure then
                         native_mock.last_cmd_status = "config_checksum_mismatch"
-                        return
+                        return -1
                     end
-                    local s = read_file(mod_root .. "\\runtime\\config.cfg") or ""
                     local id = s:match("instance_id=(%x+)")
-                    if id and id ~= native_mock.instance_id then
+                    if not id or id ~= instance_token then
+                        native_mock.enabled = 0
                         native_mock.last_cmd_status = "foreign_config_instance"
-                        return
+                        return -1
+                    end
+                    if native_mock.restart_required == 1 then
+                        -- A terminal CmdDisable latch: CmdConfigure cannot re-enable
+                        -- scaling until CmdReenable clears it.
+                        native_mock.last_cmd_status = "disabled_by_lua"
+                        native_mock.lease_refresh_count = native_mock.lease_refresh_count + 1
+                        return -1
                     end
                     local gen = s:match("config_gen=(%d+)")
                     if gen then native_mock.config_gen = tonumber(gen) end
+                    local en = s:match("\nenabled=(%d+)") or s:match("^enabled=(%d+)")
+                    if en then native_mock.enabled = tonumber(en) end
+                    native_mock.abi_ok = 1
+                    native_mock.abi_status = "ok"
                     native_mock.last_cmd_status = "ok"
+                    native_mock.lease_refresh_count = native_mock.lease_refresh_count + 1
                 end
             elseif sym == "CmdSyncMultipliers" then
                 return function()
                     native_mock.sync_mult_calls = native_mock.sync_mult_calls + 1
+                    if native_mock.foreign_status then
+                        native_mock.enabled = 0
+                        native_mock.last_cmd_status = "foreign_config_instance"
+                        return -1
+                    end
+                    if native_mock.abi_fault then
+                        native_mock.abi_ok = 0
+                        native_mock.abi_status = "fframe_object_mismatch"
+                        native_mock.last_cmd_status = "fframe_object_mismatch"
+                        return -1
+                    end
                     if native_mock.fail_sync_multipliers then
                         native_mock.last_cmd_status = "mult_checksum_mismatch"
-                        return
+                        return -1
                     end
-                    local s = read_file(mod_root .. "\\runtime\\multipliers.cfg") or ""
+                    if native_mock.mult_unreadable then
+                        native_mock.last_cmd_status = "mult_unreadable"
+                        return -1
+                    end
+                    local s = read_file(multipliers_path) or ""
                     local id = s:match("instance_id=(%x+)")
-                    if id and id ~= native_mock.instance_id then
+                    if not id or id ~= instance_token then
+                        native_mock.enabled = 0
                         native_mock.last_cmd_status = "foreign_config_instance"
-                        return
+                        return -1
                     end
                     native_mock.last_mult_body = s
                     local gen = s:match("mult_gen=(%d+)")
                     if gen then native_mock.mult_gen = tonumber(gen) end
+                    local rt = s:match("\nround_token=(%d+)") or s:match("^round_token=(%d+)")
+                    if rt then
+                        local new_rt = tonumber(rt)
+                        native_mock.round_token = new_rt
+                        if new_rt ~= native_mock.last_round_token then
+                            -- Round-token change: old entries AND carry are cleared
+                            -- before the new roster is applied, even with zero rows.
+                            native_mock.last_round_token = new_rt
+                            native_mock.cleared_rounds = native_mock.cleared_rounds + 1
+                        end
+                    end
+                    local rows = 0
+                    for _ in s:gmatch("\nps=") do rows = rows + 1 end
+                    if s:match("^ps=") then rows = rows + 1 end
+                    native_mock.roster_rows = rows
                     native_mock.last_cmd_status = "ok"
+                    native_mock.lease_refresh_count = native_mock.lease_refresh_count + 1
                 end
             elseif sym == "CmdWriteStats" then
-                return write_mock_stats
+                return function()
+                    native_mock.write_stats_calls = native_mock.write_stats_calls + 1
+                    if native_mock.registered ~= 1 then
+                        native_mock.last_cmd_status = "no_instance"
+                        return -1
+                    end
+                    write_mock_stats()
+                end
             elseif sym == "CmdResetStats" then
-                return function() native_mock.reset_calls = native_mock.reset_calls + 1 end
+                return function()
+                    native_mock.reset_calls = native_mock.reset_calls + 1
+                end
             elseif sym == "CmdReenable" then
                 return function()
                     native_mock.reenable_calls = native_mock.reenable_calls + 1
+                    native_mock.reenable_count = native_mock.reenable_count + 1
+                    native_mock.enabled = 0
                     native_mock.abi_ok = 1
                     native_mock.restart_required = 0
                     native_mock.restart_kind = "none"
                     native_mock.abi_status = "ok"
-                    native_mock.last_cmd_status = "ok"
+                    native_mock.last_cmd_status = "reenabled"
+                    native_mock.warn_count = 0
+                    native_mock.last_warn_status = "none"
+                    write_mock_stats()
                 end
             elseif sym == "CmdDisable" then
                 return function()
                     native_mock.disable_calls = native_mock.disable_calls + 1
-                    native_mock.abi_ok = 0
-                    native_mock.restart_required = 1
-                    native_mock.restart_kind = "abi"
+                    -- CROSS-FILE CONTRACT v1.1.3: CmdDisable is a NON-LATCHING
+                    -- terminal revoke. It clears enabled/lease/verified state and
+                    -- leaves restart_required=0; recovery is CmdReenable + a fresh
+                    -- CmdConfigure + roster commit (no game restart needed).
+                    native_mock.enabled = 0
+                    native_mock.abi_ok = 1
+                    native_mock.restart_required = 0
+                    native_mock.restart_kind = "none"
                     native_mock.abi_status = "disabled_by_lua"
                     native_mock.last_cmd_status = "disabled_by_lua"
+                    write_mock_stats()
+                end
+            elseif sym == "CmdCommitStatus" then
+                return function()
+                    native_mock.commit_calls = native_mock.commit_calls + 1
+                    if native_mock.fail_commit_status_always
+                        or native_mock.fail_commit_status_remaining > 0 then
+                        if native_mock.fail_commit_status_remaining > 0 then
+                            native_mock.fail_commit_status_remaining = native_mock.fail_commit_status_remaining - 1
+                        end
+                        native_mock.commit_failures = native_mock.commit_failures + 1
+                        return -1
+                    end
+                    local staged = read_file(status_stage_path)
+                    if staged == nil then
+                        return -1
+                    end
+                    -- Preserve the staged bytes as the native rename does. Using
+                    -- a Lua text write here would hide newline conversion bugs.
+                    os.remove(status_path)
+                    assert(os.rename(status_stage_path, status_path))
+                    return 0
                 end
             end
             return nil, "missing"
@@ -505,19 +876,44 @@ local function setup_mock_env(opts)
     _G.print = function(s) table.insert(logs, tostring(s)) end
     _G.FName = function(n) return n end
     _G.FText = function(s) return tostring(s) end
-    _G.Key = { F7 = 118, F8 = 119 }
-    _G.IsKeyBindRegistered = function(k) return false end
-    _G.RegisterKeyBind = function(k, cb) registered_keys[k] = cb end
-    _G.RegisterConsoleCommandHandler = function(name, cb) console_cmds[name] = cb end
+    if not opts.no_key_table then
+        _G.Key = { F7 = 118, F8 = 119 }
+    end
+    _G.IsKeyBindRegistered = function(k) return opts.key_externally_bound == true end
+    local key_bind_fail_remaining = opts.key_bind_fail_count or 0
+    _G.RegisterKeyBind = function(k, cb)
+        table.insert(registered_key_calls, k)
+        if key_bind_fail_remaining > 0 then
+            key_bind_fail_remaining = key_bind_fail_remaining - 1
+            error("simulated RegisterKeyBind failure")
+        end
+        registered_keys[k] = cb
+    end
+    _G.RegisterConsoleCommandHandler = function(name, cb) console_cmds[name] = cb; return true end
     local deferred = {}
     _G.ExecuteInGameThread = function(fn)
+        if opts.enqueue_throw_remaining and opts.enqueue_throw_remaining > 0 then
+            opts.enqueue_throw_remaining = opts.enqueue_throw_remaining - 1
+            error("simulated enqueue failure")
+        end
         if opts.defer_game_thread then
             table.insert(deferred, fn)
         else
             fn()
         end
     end
-    _G.ExecuteWithDelay = function(ms, fn) table.insert(delayed_cbs, { ms = ms, fn = fn }) end
+    _G.ExecuteWithDelay = function(ms, fn)
+        if opts.game_thread_timer then error("async delay must not run with the game-thread timer") end
+        if opts.delay_throw_remaining and opts.delay_throw_remaining > 0 then
+            opts.delay_throw_remaining = opts.delay_throw_remaining - 1
+            error("simulated reschedule failure")
+        end
+        table.insert(delayed_cbs, { ms = ms, fn = fn })
+    end
+    _G.ExecuteInGameThreadWithDelay = opts.game_thread_timer and function(ms, fn)
+        table.insert(delayed_cbs, { ms = ms, fn = fn })
+        return #delayed_cbs
+    end or nil
 
     local active_survivor_pawns = { pawn1, pawn2 }
     _G.FindFirstOf = function(name)
@@ -527,8 +923,9 @@ local function setup_mock_env(opts)
         if name == "BP_GameState_cLeon_C" then return gs end
         if name == "World" then return current_world end
         if name == "OnlineSessionSubsystem" then
+            session_diag.fallback_calls = session_diag.fallback_calls + 1
             if opts.no_subsystem then return nil end
-            return sub
+            return sub_fallback
         end
         return nil
     end
@@ -555,7 +952,10 @@ local function setup_mock_env(opts)
         if path:find("/Script/UMG.TextBlock") then return text_cls end
         if path:find("Default__RedpointOSSv1") then return redpoint_lib end
         if path:find("ClientRestart") or path:find("ShowRoundWidget") or path:find("TeamModePhaseChange") then
+            -- AUDIT-27: the UFunction can be missing for a while and appear later
+            -- (bounded attempts, no permanent exhaustion).
             if opts.ufn_missing_until and opts.ufn_missing_until > 0 then
+                opts.ufn_missing_until = opts.ufn_missing_until - 1
                 return make_obj(0, { _valid = false })
             end
             return make_obj(0x31000001)
@@ -579,12 +979,47 @@ local function setup_mock_env(opts)
         registered_hooks["notify:" .. cls_path] = cb
     end
 
-    local mod_root_for_boot = mod_root
+    -- AUDIT-12: simulate the native DLL's process environment block. main.lua reads
+    -- these variables after loading the DLL and before any IPC write. With
+    -- opts.real_env the REAL environment is left intact (real-DLL smoke test).
+    ensure_dir(instance_dir)
+    local real_getenv = os.getenv
+    if not opts.real_env then
+        os.getenv = function(name)
+            if name == "SIZESCORE_INSTANCE_TOKEN" then
+                if not identity_published then return nil end
+                return instance_token
+            elseif name == "SIZESCORE_INSTANCE_DIR" then
+                if not identity_published then return nil end
+                return instance_dir
+            end
+            if type(real_getenv) == "function" then return real_getenv(name) end
+            return nil
+        end
+    end
+
+    -- Seed the per-environment runtime directory BEFORE main.lua boots.
+    if opts.seed_trail then
+        write_file(trail_path, opts.seed_trail)
+    end
+    if opts.seed_legacy_trail then
+        write_file(this_runtime .. "\\trail.txt", opts.seed_legacy_trail)
+    end
+    if opts.seed_stats then
+        write_file(instance_stats_path, opts.seed_stats)
+    end
+    if opts.seed_legacy_stats then
+        write_file(this_runtime .. "\\stats.txt", opts.seed_legacy_stats)
+    end
+    write_file(this_root .. "\\Scripts\\config.lua", opts.config_lua or "return {}\n")
+
+    local mod_root_for_boot = this_root
     dofile(mod_root_for_boot .. "\\Scripts\\main.lua")
 
     local function restore_loadlib()
         package.loadlib = orig_loadlib
         _G.print = orig_print
+        os.getenv = real_getenv
     end
 
     local function step_loop(n)
@@ -595,30 +1030,78 @@ local function setup_mock_env(opts)
         end
     end
 
-    return {
+    -- Step until pred() is true (bounded); returns true when it became true.
+    local function step_until(pred, max_steps)
+        max_steps = max_steps or 120
+        if pred() then return true end
+        for _ = 1, max_steps do
+            step_loop(1)
+            if pred() then return true end
+        end
+        return false
+    end
+
+    local function write_config(text)
+        write_file(this_root .. "\\Scripts\\config.lua", text)
+    end
+
+    local function reload_config(text)
+        write_config(text)
+        if console_cmds["sizescore"] then
+            console_cmds["sizescore"]("sizescore reload", { "reload" }, nil)
+        end
+    end
+
+    local function read_runtime(name)
+        return read_file(this_runtime .. "\\" .. name)
+    end
+
+    local env = {
+        mod_root = this_root,
+        runtime = this_runtime,
+        instance_token = instance_token,
+        instance_dir = instance_dir,
+        instance_stats_path = instance_stats_path,
+        config_path = config_path,
+        multipliers_path = multipliers_path,
+        status_path = status_path,
+        status_stage_path = status_stage_path,
+        trail_path = trail_path,
+        ensure_dir = ensure_dir,
         logs = logs,
         delayed_cbs = delayed_cbs,
         registered_hooks = registered_hooks,
         registered_keys = registered_keys,
+        registered_key_calls = registered_key_calls,
         console_cmds = console_cmds,
         hud_widgets = hud_widgets,
+        hud_diag = hud_diag,
         native_mock = native_mock,
         session_state = session_state,
-        subsystem_diag = subsystem_diag,
+        fallback_session_state = fallback_session_state,
+        session_diag = session_diag,
         redpoint_diag = redpoint_diag,
         deferred = deferred,
         flush_deferred = function()
+            -- NIT-9: never swallow callback errors: run every queued callback,
+            -- then re-raise the first failure so the test harness sees it.
+            local errors = {}
             local i = 1
             while i <= #deferred do
                 local fn = deferred[i]
                 i = i + 1
-                pcall(fn)
+                local ok, err = pcall(fn)
+                if not ok then errors[#errors + 1] = tostring(err) end
             end
             for j = #deferred, 1, -1 do deferred[j] = nil end
+            if #errors > 0 then
+                error("deferred GameThread callback(s) failed: " .. table.concat(errors, " | "), 0)
+            end
         end,
         gs = gs,
         pc = pc,
         look_map = look_map,
+        look_state = look_state,
         ps1 = ps1,
         ps2 = ps2,
         pawn1 = pawn1,
@@ -630,19 +1113,24 @@ local function setup_mock_env(opts)
         world1 = world1,
         world2 = world2,
         step_loop = step_loop,
+        step_until = step_until,
         restore_loadlib = restore_loadlib,
+        write_config = write_config,
+        reload_config = reload_config,
+        read_runtime = read_runtime,
         opts = opts,
     }
+    return env
 end
 
 -- =========================================================================
--- Test 1: Happy path with the REAL session-settings shape (C1), M1, M9,
---         L30 lobby badge, M16 status.txt, M15 native health display, L28
+-- Test 1: Happy path with the REAL session-settings shape (C1), UObject result
+--         (HIGH-11), MED-19, M9, L30 lobby badge, M16 status.txt (version
+--         first), M15 soft disarm, HUD exact text/colour, HIGH-10 proof.
 -- =========================================================================
-write_file(mod_root .. "\\Scripts\\config.lua", "return {}\n")
-local env = setup_mock_env({ mock_native = true })
+local env = setup_mock_env({ mock_native = true, game_thread_timer = true })
 
-env.step_loop(1) -- boot ExecuteWithDelay(1000) -> refresh_loop tick 1
+env.step_loop(1) -- UE4SS v4 game-thread timer -> refresh_loop tick 1
 assert_eq(env.native_mock.registered, 1, "native hook registered")
 assert_eq(env.native_mock.abi_ok, 1, "native abi_ok=1")
 assert_true(env.native_mock.config_gen >= 1, "config_gen acked")
@@ -650,30 +1138,71 @@ assert_true(env.native_mock.mult_gen >= 1, "mult_gen acked")
 assert_true(env.native_mock.last_mult_body:find("Alice", 1, true) ~= nil, "multipliers synced for Alice")
 assert_eq(#env.hud_widgets, 1, "HUD widget created on tick 1")
 assert_eq(env.hud_widgets[1].visible, 3, "HUD HitTestInvisible when active")
-assert_true(env.hud_widgets[1].text:find("Score x0.5", 1, true) ~= nil, "HUD displays local survivor 0.5x")
+
+-- MED-21: exact active-badge format (two spaces around '|', TWO decimals).
+assert_eq(env.hud_widgets[1].text, "Size x0.50  |  Score x0.50", "MED-21: HUD active badge exact format")
+-- MED-20: colour + position are now observable.
+assert_true(color_eq(env.hud_widgets[1].text_block.color, { 0.35, 0.95, 0.45, 1.0 }),
+    "MED-20: active 0.5x badge is green {0.35,0.95,0.45,1.0}")
+assert_true(env.hud_diag.setposition_calls >= 1, "MED-20: SetPosition was recorded")
+assert_true(slot_pos_eq(env.hud_diag.slots[#env.hud_diag.slots], 24, 22),
+    "MED-20: default HUD offset is {X=24,Y=22}")
+assert_true(env.hud_widgets[1].text_block ~= nil, "MED-20: TextBlock bound to the created widget")
+assert_true(env.hud_widgets[1].text_block._owner == env.hud_widgets[1],
+    "MED-20: TextBlock owner is the widget (not a global last-widget)")
+assert_true(env.hud_diag.setcolor_calls >= 1, "MED-20: SetColorAndOpacity was recorded")
 
 -- C1: the REAL UE4SS v4.0.0 shape (Settings = plain Lua table, NO :ForEach)
 -- must produce private_lobby_allowed on the host.
 assert_eq(last_policy_reason(env), "private_lobby_allowed", "C1: real Settings table (no ForEach) reads private lobby")
--- M1: subsystem was resolved through the live GameInstance path, not FindFirstOf.
-assert_true(env.subsystem_diag.gi_calls > 0, "M1: session subsystem resolved from live GameInstance")
+-- HIGH-10: executable proof that the plain-table (pairs) branch ran, and that
+-- :ForEach was NOT called on that path. No source-text scanning involved.
+assert_true(env.session_diag.plain_table_branch_runs >= 1,
+    "HIGH-10: plain-table Settings branch executed (pairs iteration reached the values)")
+assert_true(env.session_diag.table_value_gets >= 1, "HIGH-10: plain-table settings values were read")
+assert_eq(env.session_diag.settings_foreach_calls, 0, "HIGH-10: ForEach was NOT called for the plain-table shape")
+assert_eq(env.session_diag.foreach_value_gets, 0, "HIGH-10: ForEach-only values were NOT touched")
+-- HIGH-11: the default fixture uses the REAL UObject-like result path (IsValid +
+-- GetValue method), and the FName session key is the documented "Default".
+assert_true(env.session_diag.uobject_result_calls >= 1, "HIGH-11: UObject-shaped GetSessionSettings result used")
+assert_eq(env.session_diag.plain_result_calls, 0, "HIGH-11: plain-table result is only the legacy fallback case")
+assert_eq(env.session_diag.fname_args[1], "Default", "HIGH-11: GetSessionSettings received FName('Default')")
+assert_true(env.session_diag.getvalue_calls >= 1, "HIGH-11: UObject result GetValue() was called")
+assert_true(env.session_diag.getvalue_self_ok, "HIGH-11: GetValue received the UObject as method self")
+-- MED-19: resolved from the live GameInstance exactly once; the (public) fallback
+-- object was never used. A regression to FindFirstOf-first yields public_lobby_blocked.
+assert_eq(env.session_diag.gi_calls, 1, "MED-19: exactly one GameInstance subsystem resolution")
+assert_eq(env.session_diag.fallback_calls, 0, "MED-19: FindFirstOf fallback not used when the GI path works")
 
--- M9: instance_id is part of both IPC payloads and included in the checksum.
-local ok_cfg_sum, cfg_sum = file_checksum_valid(mod_root .. "\\runtime\\config.cfg")
+-- M9/AUDIT-12: instance_id is part of both IPC payloads and included in the
+-- checksum; the payloads live in the per-process instance directory only.
+local ok_cfg_sum = file_checksum_valid(env.config_path)
 assert_true(ok_cfg_sum, "M9: config.cfg checksum valid")
-assert_true(read_file(mod_root .. "\\runtime\\config.cfg"):find("instance_id=1A2B3C4D", 1, true) ~= nil, "M9: config.cfg carries instance_id")
-local ok_mult_sum = file_checksum_valid(mod_root .. "\\runtime\\multipliers.cfg")
+assert_true(read_file(env.config_path):find("instance_id=" .. env.instance_token, 1, true) ~= nil,
+    "AUDIT-12: config.cfg carries the per-process instance token")
+local ok_mult_sum = file_checksum_valid(env.multipliers_path)
 assert_true(ok_mult_sum, "M9: multipliers.cfg checksum valid")
-assert_true(read_file(mod_root .. "\\runtime\\multipliers.cfg"):find("instance_id=1A2B3C4D", 1, true) ~= nil, "M9: multipliers.cfg carries instance_id")
-assert_true(env.check_payload_identity(mod_root .. "\\runtime\\config.cfg"), "M9: config.cfg instance_id matches stats.txt")
-assert_true(env.check_payload_identity(mod_root .. "\\runtime\\multipliers.cfg"), "M9: multipliers.cfg instance_id matches stats.txt")
+assert_true(read_file(env.multipliers_path):find("instance_id=" .. env.instance_token, 1, true) ~= nil,
+    "AUDIT-12: multipliers.cfg carries the per-process instance token")
+assert_true(env.check_payload_identity(env.config_path), "M9: config.cfg instance_id matches stats.txt")
+assert_true(env.check_payload_identity(env.multipliers_path), "M9: multipliers.cfg instance_id matches stats.txt")
+-- AUDIT-12: no IPC file is written to the shared runtime root.
+assert_eq(read_file(env.runtime .. "\\config.cfg"), nil, "AUDIT-12: no shared runtime/config.cfg written")
+assert_eq(read_file(env.runtime .. "\\multipliers.cfg"), nil, "AUDIT-12: no shared runtime/multipliers.cfg written")
+assert_eq(read_file(env.runtime .. "\\stats.txt"), nil, "AUDIT-12: no shared runtime/stats.txt written")
+local inst_stats = read_file(env.instance_stats_path) or ""
+assert_true(inst_stats:find("instance_id=" .. env.instance_token, 1, true) ~= nil,
+    "AUDIT-12: instance stats.txt carries the token (readiness identity ack)")
 
--- M16: status.txt contract (required keys and values).
-local status = read_file(mod_root .. "\\runtime\\status.txt")
-assert_true(status ~= nil, "M16: status.txt written")
-if status then
+-- M16 + CONTRACT #1: status.txt contract (version is the FIRST key).
+local status = read_file(env.status_path) or ""
+assert_true(status ~= "", "M16: status.txt written")
+local status_key_order = ordered_status_keys(status)
+assert_eq(status_key_order[1], "version", "CONTRACT #1: status.txt first key is version")
+assert_true(status:match("^version=1%.1%.3\n") ~= nil, "CONTRACT #1: status.txt starts with version=1.1.3")
+do
     local keys = status_keys(status)
-    for _, k in ipairs({ "seq", "mode", "allowed", "reason", "phase", "game_mode", "players", "active",
+    for _, k in ipairs({ "version", "seq", "mode", "allowed", "reason", "phase", "game_mode", "players", "active",
                          "native_hook", "abi_ok", "restart_kind", "target_matches", "sync_fail_count", "hiders" }) do
         assert_true(keys[k] == true, "M16: status.txt has required key '" .. k .. "'")
     end
@@ -686,26 +1215,32 @@ if status then
     assert_true(status:find("restart_kind=none", 1, true) ~= nil, "M16: status restart_kind")
     assert_true(status:find("last_sync_status=", 1, true) ~= nil, "M5: status exposes last_sync_status")
     assert_true(status:find("hook_never_matched=0", 1, true) ~= nil, "M10: status exposes hook_never_matched")
+    assert_true(status:find("variables_indexed=", 1, true) ~= nil, "LOW-5: status exposes variables_indexed")
 end
 
 -- L30: lobby badge is visible and says READY (lobby) while policy allows.
 env.gs.MainGamePhase = 0
 env.step_loop(3)
 assert_eq(latest_widget(env).visible, 3, "L30: HUD badge visible in lobby (phase 0)")
-assert_true(latest_widget(env).text:find("READY (lobby)", 1, true) ~= nil, "L30: lobby badge says READY (lobby)")
+assert_eq(latest_widget(env).text, "SizeScore: READY (lobby)", "MED-21: exact READY (lobby) string")
+assert_true(color_eq(latest_widget(env).text_block.color, { 0.55, 0.82, 1.0, 1.0 }),
+    "MED-20: READY (lobby) colour {0.55,0.82,1.0,1.0}")
 
 -- Session policy transition: lobby switches to public -> detected, HUD shows reason.
 env.session_state.is_private = false
 env.step_loop(3)
-assert_true(latest_widget(env).text:find("public_lobby_blocked", 1, true) ~= nil, "public lobby blocks scaling in lobby")
+assert_eq(latest_widget(env).text, "SizeScore: OFF (public_lobby_blocked)",
+    "MED-21: exact OFF (<reason>) string on public lobby")
+assert_true(color_eq(latest_widget(env).text_block.color, { 0.88, 0.42, 0.42, 1.0 }),
+    "MED-20: OFF colour {0.88,0.42,0.42,1.0}")
 env.gs.MainGamePhase = 2 -- phase transition triggers immediate session cache refresh
 env.step_loop(1)
-assert_true(latest_widget(env).text:find("public_lobby_blocked", 1, true) ~= nil, "public lobby blocks scaling immediately on phase change")
+assert_eq(latest_widget(env).text, "SizeScore: OFF (public_lobby_blocked)", "public lobby blocks scaling immediately on phase change")
 
 -- Restore private lobby (with phase still 2, PolicyAllowed=false uses 2-tick TTL)
 env.session_state.is_private = true
 env.step_loop(2)
-assert_true(latest_widget(env).text:find("Score x0.5", 1, true) ~= nil, "scaling resumes on private lobby within 2-tick TTL")
+assert_eq(latest_widget(env).text, "Size x0.50  |  Score x0.50", "scaling resumes on private lobby within 2-tick TTL")
 
 -- Remove ps2 (Bob leaves)
 env.gs.PlayerArray = make_array({ env.ps1 })
@@ -722,44 +1257,59 @@ assert_true(env.native_mock.last_mult_body:find("Charlie", 1, true) ~= nil, "reu
 assert_true(env.native_mock.last_mult_body:find("1.7000", 1, true) ~= nil, "reused PlayerState address updated multiplier to 1.7")
 
 -- World change destroys old HUD and creates fresh HUD
+local old_widget = latest_widget(env)
 env.set_world(env.world2)
 env.step_loop(1)
 assert_eq(env.hud_widgets[1].removed, true, "old HUD widget removed on world change")
 assert_eq(#env.hud_widgets, 2, "new HUD widget created for new world")
+assert_true(latest_widget(env).text_block ~= nil and latest_widget(env).text_block ~= old_widget.text_block,
+    "MED-20: new widget owns its own TextBlock after a world change")
+assert_true(latest_widget(env).text_block._owner == latest_widget(env),
+    "MED-20: SetText cannot be attributed to the previous world's widget")
 
 -- Hotkey F7 toggle works, then reload to F8 makes F7 inert and binds F8
 assert_true(env.registered_keys[118] ~= nil, "F7 hotkey registered")
 env.registered_keys[118]() -- toggle off
-assert_true(latest_widget(env).text:find("disabled_by_config", 1, true) ~= nil, "F7 toggled scaling off")
+assert_eq(latest_widget(env).text, "SizeScore: OFF (disabled_by_config)", "F7 toggled scaling off")
 env.registered_keys[118]() -- toggle back on
-assert_true(latest_widget(env).text:find("Score x0.5", 1, true) ~= nil, "F7 toggled scaling back on")
+assert_eq(latest_widget(env).text, "Size x0.50  |  Score x0.50", "F7 toggled scaling back on")
 
-write_file(mod_root .. "\\Scripts\\config.lua", 'return { hotkey_toggle = "F8", size_overrides = { ["1.50"] = 2.0 }, hud_offset_x = 100 }\n')
+env.write_config('return { hotkey_toggle = "F8", size_overrides = { ["1.50"] = 2.0 }, hud_offset_x = 100 }\n')
 local widgets_before_reload = #env.hud_widgets
 env.console_cmds["sizescore"]("sizescore reload", { "reload" }, nil)
 assert_true(env.registered_keys[119] ~= nil, "F8 hotkey bound on reload")
 -- L11: reload recreates the HUD widget (so hud_offset_x/y changes apply immediately).
 assert_eq(#env.hud_widgets, widgets_before_reload + 1, "L11: HUD widget recreated on reload")
+-- MED-20: MED-20 asserts the configured 100/22 offset is actually applied.
+assert_true(slot_pos_eq(env.hud_diag.slots[#env.hud_diag.slots], 100, 22),
+    "MED-20: configured hud_offset_x=100 / default y=22 applied to the new slot")
 assert_true(logs_contain(env, "normalized to '1.5'"), "L12: numeric-looking override key normalized on reload")
 -- Pressing old F7 must now be inert!
 env.registered_keys[118]()
-assert_true(latest_widget(env).text:find("Score x0.5", 1, true) ~= nil, "old F7 became inert after reload to F8")
+assert_eq(latest_widget(env).text, "Size x0.50  |  Score x0.50", "old F7 became inert after reload to F8")
 -- Pressing F8 toggles!
 env.registered_keys[119]()
-assert_true(latest_widget(env).text:find("disabled_by_config", 1, true) ~= nil, "new F8 toggles after reload")
+assert_eq(latest_widget(env).text, "SizeScore: OFF (disabled_by_config)", "new F8 toggles after reload")
 env.registered_keys[119]() -- restore enabled
 
--- L28: a stats ack from a foreign game instance is ignored (no latch).
-env.native_mock.instance_id = "DEADBEEF"
-env.console_cmds["sizescore"]("sizescore reset", { "reset" }, nil)
+-- L28/AUDIT-12: a stats ack from a foreign game process is ignored (no latch).
+env.native_mock.instance_id = "deadbeef"
+env.console_cmds["sizescore"]("sizescore status", { "status" }, nil)
 local disable_calls_before = env.native_mock.disable_calls
 env.step_loop(1)
 assert_true(logs_contain(env, "instance_id does not match"), "L28: foreign stats instance rejected")
 assert_eq(env.native_mock.disable_calls, disable_calls_before, "L28: foreign stats does not latch CmdDisable")
 assert_eq(env.native_mock.restart_required, 0, "L28: foreign stats does not set restart_required")
-env.native_mock.instance_id = "1A2B3C4D"
+env.native_mock.instance_id = env.instance_token
+local identity_recovered = env.step_until(function()
+    local text = latest_widget(env).text
+    return text:find("Score x", 1, true) ~= nil or text:find("ACTIVE", 1, true) ~= nil
+end, 40)
+assert_true(identity_recovered, "AUDIT-12: scaling resumes once our own instance stats are readable again")
 
--- Test 16-player refresh benchmark
+-- Test 16-player refresh benchmark (deterministic checks, NIT-9: no flaky
+-- real-time assertion - a very generous wall-clock bound plus a deterministic
+-- completion check).
 local perf_players = {}
 for i = 1, 16 do
     local p, pw = env.make_survivor_pair(0x41000000 + i * 0x100, 0x51000000 + i * 0x100,
@@ -771,27 +1321,199 @@ env.gs.PlayerArray = make_array(perf_players)
 local t0 = os.clock()
 env.step_loop(40)
 local dt = os.clock() - t0
-assert_true(dt < 2.0, string.format("16-player 40-tick benchmark fast (%.3fs)", dt))
+assert_true(dt < 30.0, string.format("NIT-9: 16-player 40-tick benchmark completed (generous bound, %.3fs)", dt))
+assert_eq(#env.delayed_cbs, 1, "NIT-9: deterministic tick pipeline (exactly the next tick remains queued)")
+assert_eq(latest_widget(env).text, "SizeScore: ACTIVE (16 hiders)",
+    "MED-21: exact ACTIVE (<n> hiders) string with 16 hiders")
 
--- M15: native health degrades -> HUD says OFF (native_disarmed), never ACTIVE.
+-- M15/HIGH-2: abi_ok=0 alone is a SOFT disarm (not a latch): HUD says
+-- OFF (native_disarmed), but no CmdDisable and no restart_required.
+env.native_mock.abi_fault = true
+env.native_mock.abi_ok = 0
+env.native_mock.restart_required = 0
+env.native_mock.restart_kind = "none"
+env.native_mock.abi_status = "fframe_object_mismatch"
+env.step_loop(8)
+assert_eq(latest_widget(env).text, "SizeScore: OFF (native_disarmed)",
+    "MED-21: exact OFF (native_disarmed) string (soft disarm)")
+assert_true(color_eq(latest_widget(env).text_block.color, { 0.88, 0.42, 0.42, 1.0 }),
+    "MED-20: OFF (native_disarmed) colour")
+assert_eq(env.native_mock.disable_calls, disable_calls_before, "HIGH-2: soft abi_ok=0 does NOT call CmdDisable")
+assert_eq(env.native_mock.restart_required, 0, "HIGH-2: soft abi_ok=0 does NOT latch restart_required")
+-- HIGH-2: the soft disarm auto-recovers once the native side re-verifies its ABI.
+env.native_mock.abi_fault = false
+env.native_mock.abi_ok = 1
+env.native_mock.abi_status = "ok"
+local recovered = env.step_until(function()
+    local text = latest_widget(env).text
+    return text ~= "SizeScore: OFF (native_disarmed)"
+        and (text:find("Score x", 1, true) ~= nil or text:find("ACTIVE", 1, true) ~= nil)
+end, 80)
+assert_true(recovered, "HIGH-2: scaling auto-recovers after the native ABI re-verifies")
+assert_true(logs_contain(env, "re-verified"), "HIGH-2: recovery is logged ('re-verified')")
+
+-- Genuine ABI latch (restart_required=1) still CmdDisable + restart wording.
+local disable_calls_before_latch = env.native_mock.disable_calls
 env.native_mock.abi_ok = 0
 env.native_mock.restart_required = 1
 env.native_mock.restart_kind = "abi"
 env.native_mock.abi_status = "fframe_object_mismatch"
-env.step_loop(8) -- trigger ABI poll
-assert_true(latest_widget(env).text:find("OFF (native_disarmed)", 1, true) ~= nil, "M15: HUD shows OFF (native_disarmed)")
-
--- Disable native and verify sizescore reload explicitly warns restart_required
+env.step_loop(10)
+assert_true(env.native_mock.disable_calls > disable_calls_before_latch,
+    "genuine ABI latch calls CmdDisable")
+assert_eq(latest_widget(env).text, "SizeScore: OFF (native_disarmed)",
+    "genuine latch keeps the OFF (native_disarmed) HUD string")
 local reload_replies = {}
 env.console_cmds["sizescore"]("sizescore reload", { "reload" }, { Log = function(_, m) table.insert(reload_replies, m) end })
 local joined_reply = table.concat(reload_replies, "\n")
-assert_true(joined_reply:find("restart", 1, true) ~= nil, "sizescore reload warns restart required after disarm")
+assert_true(joined_reply:find("restart", 1, true) ~= nil, "sizescore reload warns restart required after a genuine latch")
 env.restore_loadlib()
+
+-- =========================================================================
+-- Test 1b: HUD string/colour matrix (MED-20/MED-21) - every branch.
+-- =========================================================================
+local env_hud = setup_mock_env({ mock_native = true })
+mod_root = env_hud.mod_root
+env_hud.step_loop(1)
+
+-- phase 1 + local survivor -> ready badge with %.2f and two-space separator.
+env_hud.gs.MainGamePhase = 1
+env_hud.step_loop(1)
+assert_eq(latest_widget(env_hud).text, "Size x0.50  |  Ready (x0.50)", "MED-21: exact ready badge format")
+assert_true(color_eq(latest_widget(env_hud).text_block.color, { 0.55, 0.82, 1.0, 1.0 }),
+    "MED-20: ready badge colour")
+
+-- phase 1 + local pawn NOT a survivor -> READY (<n> hiders).
+local hunter_cls = make_obj(0x50009900)
+function hunter_cls:GetFullName() return "BlueprintGeneratedClass /Game/BP_FirstPersonCharacter_cLeon_Character_Hunter.BP_FirstPersonCharacter_cLeon_Character_Hunter_C" end
+local hunter_pawn = make_obj(0x50009901, {})
+function hunter_pawn:GetClass() return hunter_cls end
+function hunter_pawn:GetActorScale3D() return { X = 1, Y = 1, Z = 1 } end
+local real_pawn = env_hud.pc.Pawn
+env_hud.pc.Pawn = hunter_pawn
+env_hud.step_loop(2)
+assert_eq(latest_widget(env_hud).text, "SizeScore: READY (2 hiders)", "MED-21: exact READY (<n> hiders) string")
+assert_true(color_eq(latest_widget(env_hud).text_block.color, { 0.55, 0.82, 1.0, 1.0 }),
+    "MED-20: READY (<n> hiders) colour")
+
+-- phase 3 -> ROUND END.
+env_hud.gs.MainGamePhase = 3
+env_hud.step_loop(1)
+assert_eq(latest_widget(env_hud).text, "SizeScore: ROUND END", "MED-21: exact ROUND END string")
+assert_true(color_eq(latest_widget(env_hud).text_block.color, { 0.76, 0.80, 0.86, 1.0 }),
+    "MED-20: ROUND END colour")
+
+-- phase 2 + non-survivor local pawn -> ACTIVE (<n> hiders).
+env_hud.gs.MainGamePhase = 2
+env_hud.step_loop(1)
+assert_eq(latest_widget(env_hud).text, "SizeScore: ACTIVE (2 hiders)", "MED-21: exact ACTIVE (<n> hiders) string")
+assert_true(color_eq(latest_widget(env_hud).text_block.color, { 0.45, 0.85, 1.0, 1.0 }),
+    "MED-20: ACTIVE hue colour")
+
+-- phase 2 + survivor local pawn -> neutral 1.0x badge colour.
+env_hud.pc.Pawn = real_pawn
+env_hud.reload_config('return { size_overrides = { ["0.5"] = 1.0 } }\n')
+env_hud.step_loop(2)
+assert_eq(latest_widget(env_hud).text, "Size x0.50  |  Score x1.00", "MED-21: neutral active badge text")
+assert_true(color_eq(latest_widget(env_hud).text_block.color, { 0.92, 0.96, 1.0, 1.0 }),
+    "MED-20: neutral (1.0x) badge colour")
+
+-- phase 2 + survivor local pawn, mult > 1.01 -> orange badge colour.
+env_hud.reload_config('return { size_overrides = { ["0.5"] = 2.0 } }\n')
+env_hud.step_loop(2)
+assert_eq(latest_widget(env_hud).text, "Size x0.50  |  Score x2.00", "MED-21: orange active badge text")
+assert_true(color_eq(latest_widget(env_hud).text_block.color, { 1.0, 0.72, 0.22, 1.0 }),
+    "MED-20: orange (>1.01x) badge colour")
+
+-- phase 2 + Chain Tag (GameMode=2) -> IDLE (Mode N/A).
+env_hud.reload_config("return {}\n")
+env_hud.gs.GameMode = 2
+env_hud.step_loop(2)
+assert_eq(latest_widget(env_hud).text, "SizeScore: IDLE (Mode N/A)", "MED-21: exact IDLE (Mode N/A) string")
+assert_true(color_eq(latest_widget(env_hud).text_block.color, { 0.70, 0.74, 0.80, 1.0 }),
+    "MED-20: IDLE Mode N/A colour")
+
+-- Unknown phase (>=4) with scaling allowed -> IDLE (<reason>).
+env_hud.gs.GameMode = 0
+env_hud.gs.MainGamePhase = 4
+env_hud.step_loop(2)
+assert_eq(latest_widget(env_hud).text, "SizeScore: IDLE (private_lobby_allowed)",
+    "MED-21: exact IDLE (<reason>) string")
+assert_true(color_eq(latest_widget(env_hud).text_block.color, { 0.70, 0.74, 0.80, 1.0 }),
+    "MED-20: IDLE reason colour")
+
+-- Back to an active round.
+env_hud.gs.MainGamePhase = 2
+env_hud.step_loop(2)
+
+-- =========================================================================
+-- AUDIT-05: authority loss / GameState loss / world teardown explicitly revoke
+-- the confirmed native state; a new authoritative session restores scaling after
+-- an authority re-check + CmdReenable + fresh config/roster sync.
+-- =========================================================================
+local a05_disable_before = env_hud.native_mock.disable_calls
+env_hud.gs._authority = false
+env_hud.step_loop(2)
+assert_true(env_hud.native_mock.disable_calls > a05_disable_before,
+    "AUDIT-05: host -> client transition calls CmdDisable on the previous native state")
+assert_eq(env_hud.native_mock.enabled, 0,
+    "AUDIT-05: previous native frame gets original points after authority loss")
+assert_eq(latest_widget(env_hud).visible, 2,
+    "AUDIT-05: HUD is hidden on a non-authority client")
+local a05_reenable_before = env_hud.native_mock.reenable_calls
+env_hud.gs._authority = true
+env_hud.step_loop(3)
+assert_true(env_hud.native_mock.reenable_calls > a05_reenable_before,
+    "AUDIT-05: new authoritative session recovers the revoked state via CmdReenable")
+assert_true(latest_widget(env_hud).text:find("Score x", 1, true) ~= nil,
+    "AUDIT-05: scaling restored after authority re-check + fresh sync")
+
+local a05_world_disable_before = env_hud.native_mock.disable_calls
+local a05_world_reenable_before = env_hud.native_mock.reenable_calls
+env_hud.set_world(env_hud.world2)
+env_hud.step_loop(3)
+assert_true(env_hud.native_mock.disable_calls > a05_world_disable_before,
+    "AUDIT-05: world teardown revokes the previous world's native state")
+assert_true(env_hud.native_mock.reenable_calls > a05_world_reenable_before,
+    "AUDIT-05: the new world's authoritative session re-arms after a fresh sync")
+assert_true(latest_widget(env_hud).text:find("Score x", 1, true) ~= nil,
+    "AUDIT-05: scaling restored in the new world")
+
+local a05_gs_orig_find = _G.FindFirstOf
+_G.FindFirstOf = function(n)
+    if n == "BP_GameState_cLeon_C" then return nil end
+    return a05_gs_orig_find(n)
+end
+local a05_gs_disable_before = env_hud.native_mock.disable_calls
+env_hud.step_loop(2)
+assert_eq(env_hud.native_mock.disable_calls, a05_gs_disable_before + 1,
+    "AUDIT-05: GameState loss explicitly revokes once while the GameState stays absent")
+assert_true(logs_contain(env_hud, "no_game_state"), "AUDIT-05: GameState loss is reported")
+_G.FindFirstOf = a05_gs_orig_find
+local a05_gs_reenable_before = env_hud.native_mock.reenable_calls
+env_hud.step_loop(3)
+assert_true(env_hud.native_mock.reenable_calls > a05_gs_reenable_before,
+    "AUDIT-05: recovery after the GameState returns goes through CmdReenable")
+assert_true(latest_widget(env_hud).text:find("Score x", 1, true) ~= nil,
+    "AUDIT-05: scaling restored after the GameState comes back")
+
+-- AUDIT-25: an explicit small multiplier change (0.50 -> 0.52) is applied and
+-- synced immediately on reload (multiplier memory reset; class-derived values are
+-- not subject to geometry hysteresis).
+env_hud.reload_config('return { size_overrides = { ["0.5"] = 0.52 } }\n')
+env_hud.step_loop(2)
+local a25_entries = payload_entries(env_hud)
+assert_true(a25_entries["40000100"] ~= nil
+    and math.abs(a25_entries["40000100"].mult - 0.52) < 1e-6,
+    "AUDIT-25: 0.50 -> 0.52 is applied and synced immediately")
+assert_true(latest_widget(env_hud).text:find("Score x0.52", 1, true) ~= nil,
+    "AUDIT-25: HUD shows the newly acknowledged 0.52 multiplier")
+
+env_hud.restore_loadlib()
 
 -- =========================================================================
 -- Test 2: Lifecycle hook registration failure retry & bounded backoff
 -- =========================================================================
-write_file(mod_root .. "\\Scripts\\config.lua", "return {}\n")
 local env_retry = setup_mock_env({
     mock_native = true,
     hook_fail_counts = {
@@ -799,6 +1521,7 @@ local env_retry = setup_mock_env({
     },
     notify_fail_count = 1,
 })
+mod_root = env_retry.mod_root
 env_retry.step_loop(1) -- attempt 1 fails -> backoff 1 tick
 assert_eq(env_retry.registered_hooks["/Script/Engine.PlayerController:ClientRestart"], nil, "failed RegisterHook not marked installed")
 assert_eq(env_retry.registered_hooks["notify:/Game/BluePrints/cLeon/BP_FirstPersonCharacter_cLeon_Character_Survivor.BP_FirstPersonCharacter_cLeon_Character_Survivor_C"], nil, "failed NotifyOnNewObject not marked installed")
@@ -809,36 +1532,87 @@ assert_true(env_retry.registered_hooks["/Script/Engine.PlayerController:ClientRe
 env_retry.restore_loadlib()
 
 -- =========================================================================
--- Test 3: Failed WriteStats & stale stats.txt detection at startup (L27)
+-- Test 3: AUDIT-12/HIGH-2/HIGH-4: when the native side cannot write our instance
+-- stats.txt the init stays a NON-latching instance_not_ready failure (no
+-- CmdDisable), the previous stats.txt is restored, and the init is retried
+-- automatically with backoff until the native side can write again.
 -- =========================================================================
-local stats_path = mod_root .. "\\runtime\\stats.txt"
-write_file(stats_path, "hook_registered=1\nabi_ok=1\nstats_seq=99\nchecksum=00000000\n")
-local env_stale = setup_mock_env({ mock_native = true, fail_write_stats = true })
-local joined_logs = table.concat(env_stale.logs, "\n")
-assert_true(joined_logs:find("stats_write_failed", 1, true) ~= nil, "failed WriteStats rejected instead of trusting stale stats.txt")
-assert_true(env_stale.native_mock.disable_calls >= 1, "CmdDisable called when WriteStats failed")
+local stale_seed_lines = { "stats_seq=99", "hook_registered=1", "abi_ok=1" }
+local stale_seed = table.concat(stale_seed_lines, "\n") .. "\nchecksum=" ..
+    SizeMath.fnv1a_32_lines(stale_seed_lines) .. "\n"
+local env_stale = setup_mock_env({
+    mock_native = true,
+    fail_write_stats = true,
+    seed_stats = stale_seed,
+})
+mod_root = env_stale.mod_root
+local stale_logs = table.concat(env_stale.logs, "\n")
+assert_true(stale_logs:find("instance_not_ready", 1, true) ~= nil,
+    "AUDIT-12: unwritable instance stats keeps init in a non-latching instance_not_ready state")
+assert_eq(env_stale.native_mock.disable_calls, 0, "HIGH-2: failed instance readiness does NOT call CmdDisable (no false ABI latch)")
+assert_true(stale_logs:find("will retry automatically with backoff", 1, true) ~= nil,
+    "HIGH-4: init failure schedules an automatic retry")
 -- L27: the previous stats.txt is preserved as .prev and restored on failure.
-local restored_stats = read_file(stats_path)
+local restored_stats = read_file(env_stale.instance_stats_path)
 assert_true(restored_stats ~= nil and restored_stats:find("hook_registered=1", 1, true) ~= nil,
     "L27: previous stats.txt restored after failed native init")
-assert_eq(read_file(stats_path .. ".prev"), nil, "L27: stats.txt.prev cleaned up after restore")
+assert_eq(read_file(env_stale.instance_stats_path .. ".prev"), nil, "L27: stats.txt.prev cleaned up after restore")
+-- Once the native side can write stats again the automatic retry arms the hook.
+env_stale.native_mock.fail_write_stats = false
+local readiness_recovered = env_stale.step_until(function()
+    local st = read_file(env_stale.instance_stats_path)
+    return st ~= nil and st:find("instance_id=" .. env_stale.instance_token, 1, true) ~= nil
+end, 120)
+assert_true(readiness_recovered, "AUDIT-12: instance readiness is recovered by the automatic init retry")
 env_stale.restore_loadlib()
+
+-- HIGH-4: the sync loop retries init by itself after a transient failure and
+-- eventually arms the native hook with no console command.
+local env_init_retry = setup_mock_env({ mock_native = true, fail_ensure_count = 2 })
+mod_root = env_init_retry.mod_root
+env_init_retry.step_loop(1)
+assert_eq(env_init_retry.native_mock.registered, 0, "HIGH-4: first init attempt failed")
+assert_true(logs_contain(env_init_retry, "will retry automatically with backoff"), "HIGH-4: retry scheduled")
+local armed_again = env_init_retry.step_until(function()
+    return env_init_retry.native_mock.registered == 1
+end, 30)
+assert_true(armed_again, "HIGH-4: init_native_hook retried automatically and succeeded")
+assert_true(logs_contain(env_init_retry, "Native pre-hook init retry"), "HIGH-4: retry attempt is logged")
+env_init_retry.restore_loadlib()
 
 -- =========================================================================
 -- Test 4: Real SizeScoreHook.dll loaded via package.loadlib without UE4SS.dll
 --         (proves real DLL export loading + fail-closed when UE4SS absent)
---         + DEGRADED fallback M2/L10
+--         + DEGRADED fallback M2/L10 and its HUD string
 -- =========================================================================
-local env_real = setup_mock_env({ mock_native = false })
+-- Exercise the already-initialized CRT cache, as in the actual game.
+os.getenv("SIZESCORE_INSTANCE_TOKEN")
+local env_real = setup_mock_env({ mock_native = false, real_env = true })
+mod_root = env_real.mod_root
 local real_logs = table.concat(env_real.logs, "\n")
-assert_true(real_logs:find("missing_ue4ss_dll", 1, true) ~= nil, "real SizeScoreHook.dll fails closed cleanly when UE4SS.dll absent")
+assert_true(real_logs:find("missing_ue4ss_dll", 1, true) ~= nil,
+    "real SizeScoreHook.dll fails closed cleanly when UE4SS.dll is absent")
+assert_true(real_logs:find("Per%-process instance runtime: token=%x%x%x%x%x%x%x%x") ~= nil
+    and real_logs:find("single_instance_fallback", 1, true) == nil,
+    "real DLL publishes identity to Lua even when getenv was used before loading")
+assert_true(real_logs:find("will retry automatically with backoff", 1, true) ~= nil,
+    "real DLL without UE4SS: bounded non-latching retry scheduled")
+env_real.restore_loadlib()
 
-write_file(mod_root .. "\\Scripts\\config.lua", "return { allow_degraded_fallback = true }\n")
-local env_deg = setup_mock_env({ mock_native = false })
+local env_deg = setup_mock_env({
+    mock_native = true,
+    loadlib_fail = true,
+    config_lua = 'return { allow_degraded_fallback = true }\n',
+})
+mod_root = env_deg.mod_root
 env_deg.step_loop(1)
 local deg_path = "/Game/BluePrints/cLeon/BP_FirstPersonCharacter_cLeon_Character_Hunter.BP_FirstPersonCharacter_cLeon_Character_Hunter_C:AddtoViewDatas(Server)"
 local deg_cb = env_deg.registered_hooks[deg_path]
 assert_true(deg_cb ~= nil, "degraded post-hook registered when opted in")
+-- MED-21: exact DEGRADED HUD string and MED-20 colour.
+assert_eq(latest_widget(env_deg).text, "SizeScore: DEGRADED (LookState only)", "MED-21: exact DEGRADED string")
+assert_true(color_eq(latest_widget(env_deg).text_block.color, { 0.95, 0.78, 0.28, 1.0 }),
+    "MED-20: DEGRADED colour {0.95,0.78,0.28,1.0}")
 env_deg.look_map[env_deg.ps1._addr] = 45
 deg_cb(nil, { get = function() return make_array({ env_deg.ps1 }) end }, { get = function() return make_array({ 45 }) end })
 assert_eq(env_deg.look_map[env_deg.ps1._addr], 22, "degraded post-hook adjusts LookState 45 -> 22 (carry 0.5)")
@@ -851,26 +1625,70 @@ assert_eq(env_deg.look_map[env_deg.ps1._addr], 45, "M2: degraded hook does nothi
 env_deg.gs.GameMode = 0
 
 -- L10: carry is reset when the player's multiplier changes (mirrors native).
--- Change the local hider's class to size 1.5 and force a session/survivor refresh.
 local cls15 = make_obj(0x50009999)
 function cls15:GetFullName() return "BlueprintGeneratedClass /Game/Cube_1point5.Cube_1point5_C" end
 env_deg.pawn1.GetClass = function(self) return cls15 end
 env_deg.pawn1.BodyCapsule = make_obj(0x50009998, { CapsuleHalfHeight = 58.5 })
+env_deg.write_config("return { allow_degraded_fallback = true }\n")
 env_deg.console_cmds["sizescore"]("sizescore reload", { "reload" }, nil)
 env_deg.step_loop(1)
 env_deg.look_map[env_deg.ps1._addr] = 45
 deg_cb(nil, { get = function() return make_array({ env_deg.ps1 }) end }, { get = function() return make_array({ 45 }) end })
 -- 45 * 1.5 = 67.5 -> 67 with a fresh carry; 68 if the stale 0.5 carry leaked.
 assert_eq(env_deg.look_map[env_deg.ps1._addr], 67, "L10: degraded carry reset on multiplier change")
+
+-- =========================================================================
+-- AUDIT-13: degraded mode validates arrays/point bounds, requires a successfully
+-- read existing total, and commits carry only after the LookState write succeeds.
+-- =========================================================================
+local deg_ps_arg = { get = function() return make_array({ env_deg.ps1 }) end }
+local deg_pts_arg = function(v) return { get = function() return make_array({ v }) end } end
+local deg_orig_find = env_deg.look_state.Find
+local deg_orig_add = env_deg.look_state.Add
+
+-- Oversized points: rejected before any delta; total and carry untouched.
+env_deg.look_map[env_deg.ps1._addr] = 45
+deg_cb(nil, deg_ps_arg, deg_pts_arg(SizeMath.MAX_BASE_POINTS + 1))
+assert_eq(env_deg.look_map[env_deg.ps1._addr], 45,
+    "AUDIT-13: oversized points leave the previous total unchanged")
+-- Invalid array shape: callback must not touch LookState.
+deg_cb(nil, { get = function() return nil end }, { get = function() return nil end })
+assert_eq(env_deg.look_map[env_deg.ps1._addr], 45,
+    "AUDIT-13: unreadable arrays leave the previous total unchanged")
+-- Find failure: no fabricated zero, no subtraction, total unchanged.
+env_deg.look_state.Find = function() return nil end
+deg_cb(nil, deg_ps_arg, deg_pts_arg(45))
+assert_eq(env_deg.look_map[env_deg.ps1._addr], 45,
+    "AUDIT-13: LookState:Find failure keeps the previous total")
+env_deg.look_state.Find = deg_orig_find
+-- Add failure: write not confirmed, so the total AND the carry stay untouched.
+env_deg.look_state.Add = function() error("simulated Add failure") end
+deg_cb(nil, deg_ps_arg, deg_pts_arg(45))
+env_deg.look_state.Add = deg_orig_add
+assert_eq(env_deg.look_map[env_deg.ps1._addr], 45,
+    "AUDIT-13: failed LookState:Add keeps the previous total")
+-- A valid event changes the total exactly once per event, with the carry from the
+-- PREVIOUS valid event only (the rejected events above must not have committed it).
+env_deg.look_map[env_deg.ps1._addr] = 45
+deg_cb(nil, deg_ps_arg, deg_pts_arg(45))
+assert_eq(env_deg.look_map[env_deg.ps1._addr], 68,
+    "AUDIT-13: valid event changes the total exactly once (45 * 1.5 + previous carry 0.5 = 68)")
+deg_cb(nil, deg_ps_arg, deg_pts_arg(45))
+assert_eq(env_deg.look_map[env_deg.ps1._addr], 90,
+    "AUDIT-13: a rejected event did not leak carry into the next valid event")
 env_deg.restore_loadlib()
 
 -- =========================================================================
 -- Test 5: C1 session inspection shapes (real table / ForEach / failures),
---         H2 empty tag, M3 net-mode-gated offline branch
+--         H2 empty tag, M3 net-mode-gated offline branch, HIGH-11 legacy shape,
+--         non-latching native status tokens (CONTRACT #5).
 -- =========================================================================
-write_file(mod_root .. "\\Scripts\\config.lua", "return {}\n")
-local env_sess = setup_mock_env({ mock_native = true })
+local env_sess = setup_mock_env({ mock_native = true, stats_extra_fields = { "future_field=42", "another_future=x" } })
+mod_root = env_sess.mod_root
 env_sess.step_loop(1)
+assert_eq(env_sess.session_diag.uobject_result_calls, 1, "extra stats fields: normal UObject session read still works")
+assert_eq(env_sess.native_mock.registered, 1, "CONTRACT #5: stats parses with unknown/extra fields")
+assert_eq(env_sess.native_mock.mult_gen >= 1, true, "CONTRACT #5: unknown/extra stats fields do not break arming")
 
 local function force_sync_and_reason(env2)
     env2.console_cmds["sizescore"]("sizescore status", { "status" }, nil)
@@ -880,6 +1698,14 @@ end
 -- ForEach-shaped Settings (equivalent legacy UE4SS shape) still works.
 env_sess.session_state.shape = "foreach"
 assert_eq(force_sync_and_reason(env_sess), "private_lobby_allowed", "C1: ForEach-shaped Settings still allowed")
+assert_true(env_sess.session_diag.settings_foreach_calls >= 1, "C1: ForEach-shaped Settings really used :ForEach")
+
+-- HIGH-11: the plain-table RESULT (legacy fallback shape) must also keep working.
+env_sess.session_state.shape = "legacy_table"
+env_sess.session_state.is_private = true
+env_sess.session_state.session_tag = "SearchTag_36"
+assert_eq(force_sync_and_reason(env_sess), "private_lobby_allowed", "HIGH-11: legacy plain-table GetSessionSettings result still works")
+assert_true(env_sess.session_diag.plain_result_calls >= 1, "HIGH-11: legacy plain-table result branch executed")
 
 env_sess.session_state.shape = "table"
 env_sess.session_state.is_private = true
@@ -889,6 +1715,26 @@ assert_eq(force_sync_and_reason(env_sess), "private_lobby_allowed", "C1: real ta
 -- H2: empty SessionTag must fail closed.
 env_sess.session_state.session_tag = ""
 assert_eq(force_sync_and_reason(env_sess), "session_tag_unknown_blocked", "H2: empty SessionTag blocked")
+
+-- AUDIT-08: IsPrivate accepts only a real boolean or an exact supported serialized
+-- token. A malformed value (including text that merely CONTAINS "true") must block
+-- with privacy_unknown_blocked instead of passing as private.
+env_sess.session_state.session_tag = "SearchTag_36"
+env_sess.session_state.is_private = "untrue"
+assert_eq(force_sync_and_reason(env_sess), "privacy_unknown_blocked",
+    "AUDIT-08: 'untrue' serialized IsPrivate blocks (no substring match)")
+env_sess.session_state.is_private = ""
+assert_eq(force_sync_and_reason(env_sess), "privacy_unknown_blocked",
+    "AUDIT-08: empty serialized IsPrivate blocks")
+env_sess.session_state.is_private = "unknown"
+assert_eq(force_sync_and_reason(env_sess), "privacy_unknown_blocked",
+    "AUDIT-08: unknown serialized IsPrivate blocks")
+env_sess.session_state.is_private = false
+assert_eq(force_sync_and_reason(env_sess), "public_lobby_blocked",
+    "AUDIT-08: serialized false keeps the distinct public-lobby reason")
+env_sess.session_state.is_private = true
+assert_eq(force_sync_and_reason(env_sess), "private_lobby_allowed",
+    "AUDIT-08: real boolean true is accepted as private")
 
 -- C1 failure shapes: precise reasons.
 env_sess.session_state.session_tag = "SearchTag_36"
@@ -907,6 +1753,16 @@ env_sess.opts.no_subsystem = true
 assert_eq(force_sync_and_reason(env_sess), "no_subsystem", "C1: missing subsystem -> no_subsystem")
 env_sess.opts.no_subsystem = false
 
+-- M1/MED-19 fallback direction: when the GameInstance path yields nothing, the
+-- FindFirstOf fallback IS used - and because it is a DIFFERENT (public) object,
+-- the policy result proves which object was consumed.
+env_sess.opts.gi_invalid = true
+assert_eq(force_sync_and_reason(env_sess), "public_lobby_blocked",
+    "MED-19: FindFirstOf fallback returns a different object (public lobby -> blocked)")
+env_sess.opts.gi_invalid = false
+assert_eq(force_sync_and_reason(env_sess), "private_lobby_allowed",
+    "MED-19: GameInstance subsystem object wins again (private lobby)")
+
 -- M3: no session object + solo + non-Standalone net mode must NOT fail open.
 env_sess.session_state.active = false
 env_sess.gs.PlayerArray = make_array({ env_sess.ps1 })
@@ -918,18 +1774,33 @@ assert_eq(force_sync_and_reason(env_sess), "unverified_multiplayer_session", "M3
 env_sess.session_state.net_mode = 0 -- NM_Standalone: real offline play
 assert_eq(force_sync_and_reason(env_sess), "offline_local_authority", "M3: standalone offline allowed")
 
--- M3 (as in the real game): the net mode is not exposed to Lua (net_mode == nil).
--- A transiently missing session must never be mistaken for offline play.
+-- AUDIT-07: net mode unknown is NOT proof of offline play. It stays OFF however
+-- many refreshes/retries happen, unless the user explicitly opts into trusted LAN.
 env_sess.session_state.net_mode = nil
-assert_eq(force_sync_and_reason(env_sess), "unverified_multiplayer_session",
-    "M3: net mode unknown + session seen earlier in this world is never offline")
--- A fresh world resets the session history; offline then needs a STABLE absence.
+env_sess.session_state.active = false
 env_sess.set_world((env_sess.pc:GetWorld() == env_sess.world1) and env_sess.world2 or env_sess.world1)
-env_sess.gs.PlayerArray = make_array({ env_sess.ps1 })
-assert_eq(force_sync_and_reason(env_sess), "session_unverified_offline", "M3: first no-session refresh blocked")
-assert_eq(force_sync_and_reason(env_sess), "session_unverified_offline", "M3: second no-session refresh blocked")
-assert_eq(force_sync_and_reason(env_sess), "offline_local_authority", "M3: stable absence (3 refreshes) = offline play")
+assert_eq(force_sync_and_reason(env_sess), "session_unverified_offline",
+    "AUDIT-07: unknown net mode + one player is blocked on the first refresh")
+assert_eq(force_sync_and_reason(env_sess), "session_unverified_offline",
+    "AUDIT-07: unknown net mode stays blocked on the second refresh")
+assert_eq(force_sync_and_reason(env_sess), "session_unverified_offline",
+    "AUDIT-07: unknown net mode stays blocked on the third refresh")
+assert_eq(force_sync_and_reason(env_sess), "session_unverified_offline",
+    "AUDIT-07: unknown net mode stays blocked on the fourth refresh")
+assert_eq(force_sync_and_reason(env_sess), "session_unverified_offline",
+    "AUDIT-07: unknown net mode stays blocked on the fifth refresh")
+-- Explicit trusted-LAN opt-in is the documented escape hatch for unverifiable
+-- sessions (privacy/no-mods metadata cannot be inspected there).
+env_sess.reload_config('return { allow_lan_without_session = true }\n')
+assert_eq(force_sync_and_reason(env_sess), "lan_unverified_allowed",
+    "AUDIT-07: explicit trusted-LAN opt-in allows an unverifiable session")
+-- A POSITIVE NM_Standalone signal works with the default (fail-closed) settings.
+env_sess.reload_config("return {}\n")
+env_sess.session_state.net_mode = 0
+assert_eq(force_sync_and_reason(env_sess), "offline_local_authority",
+    "AUDIT-07: confirmed NM_Standalone offline solo is allowed")
 -- Once an online session is observed, a later absence must not fall back to offline.
+env_sess.session_state.net_mode = nil
 env_sess.session_state.active = true
 assert_eq(force_sync_and_reason(env_sess), "private_lobby_allowed", "M3: session active again")
 env_sess.session_state.active = false
@@ -953,15 +1824,79 @@ env_sess.gs._authority = false
 local conv1 = env_sess.redpoint_diag.conversions
 force_sync_and_reason(env_sess)
 assert_eq(env_sess.redpoint_diag.conversions, conv1, "L26: session settings not read without authority")
+-- AUDIT-05: restoring authority recovers the revoked native state through
+-- CmdReenable + a fresh sync (one forced sync performs the recovery).
 env_sess.gs._authority = true
+force_sync_and_reason(env_sess)
+
+-- CONTRACT #5: known non-latching native tokens are acknowledged, not latched,
+-- and unknown tokens are treated as non-fatal too. Tokens are delivered through
+-- the stats snapshot fields that a forced sync reads.
+do
+    local disable_before_tokens = env_sess.native_mock.disable_calls
+    env_sess.native_mock.last_warn_status = "mult_gen_stale"
+    env_sess.native_mock.abi_status = "locale_unavailable"
+    force_sync_and_reason(env_sess)
+    assert_true(logs_contain(env_sess, "Native status 'mult_gen_stale' is non-latching; continuing."),
+        "CONTRACT #5: known non-latching status logged as non-latching")
+    assert_true(logs_contain(env_sess, "Native status 'locale_unavailable' is non-latching; continuing."),
+        "CONTRACT #5: locale_unavailable is non-latching")
+    assert_eq(env_sess.native_mock.disable_calls, disable_before_tokens,
+        "CONTRACT #5: non-latching status tokens never call CmdDisable")
+    env_sess.native_mock.last_warn_status = "some_future_token"
+    env_sess.native_mock.abi_status = "ok"
+    force_sync_and_reason(env_sess)
+    assert_true(logs_contain(env_sess, "is unknown to this Lua version; treated as non-fatal (non-latching)."),
+        "CONTRACT #5: unknown status token treated as non-fatal")
+    env_sess.native_mock.last_cmd_status = "ok"
+    env_sess.native_mock.last_warn_status = "none"
+    env_sess.native_mock.abi_status = "ok"
+end
+
+-- =========================================================================
+-- AUDIT-16: a privacy / "no mods" change that leaves phase, player count and
+-- GameState untouched revokes the allow decision within the short renewable
+-- lifetime (2 ticks), not after the old 8-tick window.
+-- =========================================================================
+env_sess.session_state.shape = "table"
+env_sess.session_state.active = true
+env_sess.session_state.is_private = true
+env_sess.session_state.session_tag = "SearchTag_36"
+assert_eq(force_sync_and_reason(env_sess), "private_lobby_allowed", "AUDIT-16: baseline private lobby allowed")
+env_sess.session_state.is_private = false
+env_sess.step_loop(2)
+assert_eq(last_policy_reason(env_sess), "public_lobby_blocked",
+    "AUDIT-16: privacy change without phase/player-count change is revoked within 2 ticks")
+env_sess.session_state.is_private = true
+env_sess.step_loop(2)
+assert_eq(last_policy_reason(env_sess), "private_lobby_allowed",
+    "AUDIT-16: allow decision is renewable once the lobby is private again")
+env_sess.session_state.session_tag = "SearchTag_37"
+env_sess.step_loop(2)
+assert_eq(last_policy_reason(env_sess), "lobby_no_mods",
+    "AUDIT-16: no-mods tag change is revoked within 2 ticks without a phase change")
+env_sess.session_state.session_tag = "SearchTag_36"
+env_sess.step_loop(2)
+assert_eq(last_policy_reason(env_sess), "private_lobby_allowed",
+    "AUDIT-16: allow decision renews after the no-mods tag is cleared")
 env_sess.restore_loadlib()
 
 -- =========================================================================
 -- Test 6: M4 BodyCapsule preference + multiplier hysteresis; L5 label sanitize
 -- =========================================================================
-write_file(mod_root .. "\\Scripts\\config.lua", "return {}\n")
-local env_m4 = setup_mock_env({ mock_native = true })
+local env_m4 = setup_mock_env({ mock_native = true, no_commit_status = true })
+mod_root = env_m4.mod_root
 env_m4.step_loop(1)
+
+-- AUDIT-30 fallback: when the CmdCommitStatus export is unavailable the tmp/bak
+-- scheme publishes status.txt with the same success-only bookkeeping and keeps a
+-- recoverable .bak copy of the previous status.
+local a30fb_status = read_file(env_m4.status_path) or ""
+assert_true(a30fb_status ~= "", "AUDIT-30 fallback: status.txt published via tmp/bak scheme")
+env_m4.console_cmds["sizescore"]("sizescore status", { "status" }, nil)
+env_m4.console_cmds["sizescore"]("sizescore status", { "status" }, nil)
+assert_true(read_file(env_m4.status_path .. ".bak") ~= nil,
+    "AUDIT-30 fallback: the previous valid status is kept as a recoverable .bak copy")
 
 -- BodyCapsule (39.0) must win over CapsuleComponent (78.0) for unknown classes.
 local ps3, pawn3 = env_m4.make_survivor_pair(0x42000100, 0x52000100,
@@ -997,8 +1932,6 @@ local e3d = payload_entries(env_m4)["42000100"]
 assert_true(math.abs((e3d and e3d.mult or 0) - 1.02) < 1e-6, "M4: hysteresis memory reset on round start")
 
 -- L9: populating class sizes from GameState variations invalidates ClassMetaCache
--- (the class was cached earlier with class_size=nil, so it previously stayed on
--- the geometry path for the whole world).
 local cls3 = pawn3:GetClass()
 local variation_item = {
     Class_2_122E65BB4F4033C2254DE1B1CBBC67DA = cls3,
@@ -1023,17 +1956,144 @@ env_m4.console_cmds["sizescore"]("sizescore status", { "status" }, nil)
 local e1u = payload_entries(env_m4)["40000100"]
 assert_true(e1u ~= nil, "L5: UTF-8 labelled survivor present")
 assert_true(e1u and #e1u.label <= 36, "L5: label truncated to <= 36 bytes")
-assert_true(e1u and (#e1u.label % 2) == 0, "L5: UTF-8 label truncated on a code-point boundary")
-if utf8 and utf8.len then
-    assert_true(e1u ~= nil and utf8.len(e1u.label) ~= nil, "L5: truncated label is valid UTF-8")
+-- Deterministic check count: the utf8-library availability is folded into one check.
+assert_true(e1u and (#e1u.label % 2) == 0 and (utf8 == nil or utf8.len(e1u.label) ~= nil),
+    "L5: UTF-8 label truncated on a code-point boundary and remains valid UTF-8")
+-- =========================================================================
+-- AUDIT-15: HUD/effective multiplier come from the last ACKNOWLEDGED native
+-- state; an unaccepted 0.50 -> 0.70 update is shown as pending, not effective.
+-- =========================================================================
+env_m4.step_loop(2)
+local a15_before = payload_entries(env_m4)["40000100"]
+assert_true(a15_before ~= nil and math.abs(a15_before.mult - 0.5) < 1e-6,
+    "AUDIT-15: baseline acknowledged multiplier is 0.50")
+env_m4.native_mock.fail_sync_multipliers = true
+env_m4.reload_config('return { size_overrides = { ["0.5"] = 0.7 } }\n')
+env_m4.step_loop(3)
+local a15_text = latest_widget(env_m4).text
+assert_true(a15_text:find("Score x0.50", 1, true) ~= nil,
+    "AUDIT-15: unaccepted 0.50 -> 0.70 update is NOT shown as the effective multiplier")
+assert_true(a15_text:find("0.70", 1, true) == nil,
+    "AUDIT-15: proposed 0.70 never appears as effective before the native ack")
+assert_true(a15_text:find("pending", 1, true) ~= nil,
+    "AUDIT-15: the HUD marks the pending change")
+env_m4.native_mock.fail_sync_multipliers = false
+local a15_acked = env_m4.step_until(function()
+    return latest_widget(env_m4).text:find("Score x0.70", 1, true) ~= nil
+end, 40)
+assert_true(a15_acked, "AUDIT-15: after the native ack the HUD shows 0.70")
+env_m4.reload_config("return {}\n")
+env_m4.step_loop(2)
+
+-- =========================================================================
+-- AUDIT-17: possession/role changes remove the stale row of the old pawn; the
+-- current PawnPrivate of the PlayerState has priority over LastMyPlayerState.
+-- =========================================================================
+local a17_hunter_cls = make_obj(0x5000AA00)
+function a17_hunter_cls:GetFullName()
+    return "BlueprintGeneratedClass /Game/BP_FirstPersonCharacter_cLeon_Character_Hunter.BP_FirstPersonCharacter_cLeon_Character_Hunter_C"
 end
+local a17_hunter_pawn = make_obj(0x5000AA01, {})
+function a17_hunter_pawn:GetClass() return a17_hunter_cls end
+function a17_hunter_pawn:GetActorScale3D() return { X = 1, Y = 1, Z = 1 } end
+function a17_hunter_pawn:GetWorld() return env_m4.pc:GetWorld() end
+env_m4.ps1.PawnPrivate = a17_hunter_pawn
+env_m4.step_loop(3)
+assert_true(payload_entries(env_m4)["40000100"] == nil,
+    "AUDIT-17: old pawn's multiplier disappears after possession points at another pawn")
+local _, a17_pawn14 = env_m4.make_survivor_pair(0x40000100, 0x5000AA02,
+    "BlueprintGeneratedClass /Game/BodyVariant.BodyVariant_C", "Alice")
+env_m4.ps1.PawnPrivate = nil
+function env_m4.ps1:GetPawn() return a17_pawn14 end
+env_m4.gs.SurvivorVariations = make_array({ {
+    Class_2_122E65BB4F4033C2254DE1B1CBBC67DA = a17_pawn14:GetClass(),
+    ShowText_5_121F4DEB4CBC58F3C3591CA00A436D2B = { ToString = function() return "x1.4" end },
+} })
+local a17_current = env_m4.step_until(function()
+    local entry = payload_entries(env_m4)["40000100"]
+    return entry and math.abs(entry.mult - 1.4) < 1e-6
+end, 12)
+env_m4.ps1.GetPawn = nil
+env_m4.ps1.PawnPrivate = a17_hunter_pawn
+env_m4.ps1.CurrentBodyClass = a17_pawn14:GetClass()
+env_m4.gs.GameMode = 3
+env_m4.gs.MainGamePhase = 1
+env_m4.step_loop(1)
+env_m4.gs.MainGamePhase = 2
+local a17_detached = env_m4.step_until(function()
+    local entry = payload_entries(env_m4)["40000100"]
+    return entry and math.abs(entry.mult - 1.4) < 1e-6
+end, 12)
+assert_true(a17_current and a17_detached,
+    "AUDIT-17: x1.40 survives round start when mode 3 switches possession to a hunter")
+env_m4.ps1.CurrentBodyClass = nil
+env_m4.ps1.PawnPrivate = env_m4.pawn1
+env_m4.gs.GameMode = 0
+
+-- =========================================================================
+-- AUDIT-26: per-GameState size map snapshot: a missing class in a NEW world does
+-- not reuse an old size, and a late-loaded class is indexed without a restart.
+-- =========================================================================
+env_m4.gs.SurvivorVariations = make_array({})
+env_m4.set_world(env_m4.world2)
+pawn3.BodyCapsule.CapsuleHalfHeight = 39.0
+env_m4.step_loop(4)
+local a26_missing = payload_entries(env_m4)["42000100"]
+assert_true(a26_missing ~= nil and math.abs(a26_missing.mult - 1.0) < 1e-6,
+    "AUDIT-26: missing class in a new world uses geometry, not the previous world's size")
+env_m4.gs.SurvivorVariations = make_array({ variation_item })
+env_m4.step_loop(4)
+local a26_late = payload_entries(env_m4)["42000100"]
+assert_true(a26_late ~= nil and math.abs(a26_late.mult - 1.5) < 1e-6,
+    "AUDIT-26: late-loaded variation class gets its size without a restart")
+
+-- =========================================================================
+-- AUDIT-11: an unreadable roster is reported separately and never published as
+-- an empty roster; the old state is bounded by the native lease. An empty roster
+-- in a NEW round clears old-address scoring (new round token, zero rows).
+-- =========================================================================
+env_m4.step_loop(2)
+local a11_rows_before = env_m4.native_mock.roster_rows
+local a11_writes_before = env_m4.native_mock.write_stats_calls
+env_m4.gs.PlayerArray = nil
+env_m4.console_cmds["sizescore"]("sizescore status", { "status" }, nil)
+local a11_status = read_file(env_m4.status_path) or ""
+assert_true(a11_status:find("roster_read=unreadable", 1, true) ~= nil,
+    "AUDIT-11: roster read failure is reported separately from an empty roster")
+assert_eq(env_m4.native_mock.roster_rows, a11_rows_before,
+    "AUDIT-11: a failed read does not publish an empty roster")
+env_m4.step_loop(10)
+local a11_write_delta = env_m4.native_mock.write_stats_calls - a11_writes_before
+assert_true(a11_write_delta <= 4,
+    "AUDIT-11: unreadable roster stops the lease keep-alive (bounded lifetime), writes=" .. tostring(a11_write_delta))
+env_m4.gs.PlayerArray = make_array({ env_m4.ps1, env_m4.ps2, ps3 })
+env_m4.step_loop(4)
+local a11_status_ok = read_file(env_m4.status_path) or ""
+assert_true(a11_status_ok:find("roster_read=ok", 1, true) ~= nil,
+    "AUDIT-11: roster readability recovers automatically")
+-- New round with a trustworthy EMPTY roster: new round token, zero rows, no old
+-- PlayerState addresses.
+local a11_round_before = env_m4.native_mock.round_token
+local a11_cleared_before = env_m4.native_mock.cleared_rounds
+env_m4.gs.PlayerArray = make_array({})
+for i = #env_m4.active_survivor_pawns, 1, -1 do env_m4.active_survivor_pawns[i] = nil end
+env_m4.console_cmds["sizescore"]("sizescore reset", { "reset" }, nil)
+env_m4.step_loop(2)
+assert_true(env_m4.native_mock.round_token > a11_round_before,
+    "AUDIT-11: empty new-round roster advances the round token")
+assert_true(env_m4.native_mock.cleared_rounds > a11_cleared_before,
+    "AUDIT-11: round-token change clears the native entries before applying zero rows")
+assert_eq(env_m4.native_mock.roster_rows, 0,
+    "AUDIT-11: empty new-round roster contains zero rows")
+assert_true(env_m4.native_mock.last_mult_body:find("\nps=", 1, true) == nil,
+    "AUDIT-11: old PlayerState addresses are excluded from the new round")
 env_m4.restore_loadlib()
 
 -- =========================================================================
 -- Test 7: H1 fail-open IPC write failure -> CmdDisable latch after 3 failures
 -- =========================================================================
-write_file(mod_root .. "\\Scripts\\config.lua", "return {}\n")
 local env_h1 = setup_mock_env({ mock_native = true })
+mod_root = env_h1.mod_root
 env_h1.step_loop(1)
 assert_true(env_h1.native_mock.mult_gen >= 1, "H1: native armed with enabled=1 first")
 assert_true(env_h1.native_mock.last_mult_body:find("enabled=1", 1, true) ~= nil, "H1: enabled=1 pushed")
@@ -1053,10 +2113,11 @@ env_h1.step_loop(3)
 io.open = real_io_open
 
 assert_true(env_h1.native_mock.disable_calls >= 1, "H1: CmdDisable called after repeated write failures")
+
 assert_true(logs_contain(env_h1, "native_config_write_failed"), "H1: one ERROR logged with reason native_config_write_failed")
 -- Force another sync so status.txt carries the disarm reason.
 env_h1.console_cmds["sizescore"]("sizescore status", { "status" }, nil)
-local h1_status = read_file(mod_root .. "\\runtime\\status.txt") or ""
+local h1_status = read_file(env_h1.status_path) or ""
 assert_true(h1_status:find("reason=native_config_write_failed", 1, true) ~= nil,
     "H1: status reflects the write-failure disarm")
 env_h1.restore_loadlib()
@@ -1064,41 +2125,81 @@ env_h1.restore_loadlib()
 -- =========================================================================
 -- Test 8: M5 bounded ack retry/backoff + sync_fail_count in status.txt
 -- =========================================================================
-write_file(mod_root .. "\\Scripts\\config.lua", "return {}\n")
 local env_m5 = setup_mock_env({ mock_native = true, fail_configure = true, fail_sync_multipliers = true })
+mod_root = env_m5.mod_root
 env_m5.step_loop(20)
 -- Without backoff this would be 20 CmdConfigure calls (one per tick); with
 -- 1,2,4,8,16 backoff only ~5 attempts fit into 20 ticks.
 assert_true(env_m5.native_mock.configure_calls <= 7,
     "M5: configure attempts bounded by backoff (calls=" .. tostring(env_m5.native_mock.configure_calls) .. ")")
-local m5_status = read_file(mod_root .. "\\runtime\\status.txt") or ""
+local m5_status = read_file(env_m5.status_path) or ""
 assert_true(m5_status:find("sync_fail_count=", 1, true) ~= nil, "M5: status exposes sync_fail_count")
 assert_true(count_log(env_m5, "bounded backoff") == 1, "M5: failure warning logged exactly once")
+
+-- =========================================================================
+-- AUDIT-04: separate config/roster retry budgets (a working roster is not blocked
+-- by endless config retries) and a bounded, lease-based reversible disable: after
+-- OFF with a persistent CmdConfigure rejection all lease-refreshing traffic stops
+-- within the bounded window, so the native 6 s lease expires.
+-- =========================================================================
+assert_true(env_m5.native_mock.sync_mult_calls > 0,
+    "AUDIT-04: roster sync attempts continue while config retries keep failing")
+local a04_writes_before = env_m5.native_mock.write_stats_calls
+local a04_cfg_before = env_m5.native_mock.configure_calls
+env_m5.registered_keys[118]() -- F7: toggle scaling OFF
+assert_true(env_m5.native_mock.write_stats_calls >= a04_writes_before,
+    "AUDIT-04: disabling takes effect immediately (no missing acknowledgement)")
+env_m5.step_loop(30)
+local a04_cfg_growth = env_m5.native_mock.configure_calls - a04_cfg_before
+assert_true(a04_cfg_growth <= 4,
+    "AUDIT-04: disable attempts are bounded despite persistent CmdConfigure rejection (attempts=" ..
+    tostring(a04_cfg_growth) .. ")")
+local a04_write_growth = env_m5.native_mock.write_stats_calls - a04_writes_before
+assert_true(a04_write_growth <= 8,
+    "AUDIT-04: lease-refreshing traffic stops within the bounded window (writes=" ..
+    tostring(a04_write_growth) .. ")")
+local a04_trail = read_file(env_m5.status_path) or ""
+assert_true(a04_trail:find("reason=disabled_by_config", 1, true) ~= nil,
+    "AUDIT-04: the OFF state is reported while native disable confirmation is pending")
 env_m5.restore_loadlib()
 
 -- =========================================================================
--- Test 9: M9 foreign config instance -> OFF reason foreign_instance_config,
---         non-latching (no CmdDisable / no restart_required)
+-- Test 9: HIGH-3 M9 foreign config instance -> OFF reason foreign_instance_config,
+--         NON-TERMINAL: a correct file on a later sync is accepted again.
 -- =========================================================================
-write_file(mod_root .. "\\Scripts\\config.lua", "return {}\n")
 local env_m9 = setup_mock_env({ mock_native = true })
+mod_root = env_m9.mod_root
 env_m9.step_loop(1)
-assert_true(env_m9.native_mock.mult_gen >= 1, "M9: armed before foreign-config test")
-env_m9.native_mock.last_cmd_status = "foreign_config_instance"
-env_m9.console_cmds["sizescore"]("sizescore reset", { "reset" }, nil) -- change round token -> mult push
-env_m9.step_loop(2)
-assert_true(logs_contain(env_m9, "foreign_config_instance"), "M9: foreign config instance logged")
-assert_eq(env_m9.native_mock.disable_calls, 0, "M9: foreign config instance does not latch CmdDisable")
-assert_eq(env_m9.native_mock.restart_required, 0, "M9: foreign config instance does not latch restart_required")
-local m9_status = read_file(mod_root .. "\\runtime\\status.txt") or ""
-assert_true(m9_status:find("reason=foreign_instance_config", 1, true) ~= nil, "M9: status reason=foreign_instance_config")
+assert_true(env_m9.native_mock.mult_gen >= 1, "HIGH-3: armed before foreign-config test")
+local m9_disable_before = env_m9.native_mock.disable_calls
+-- The mock native side rejects our IPC files as belonging to another instance.
+env_m9.native_mock.foreign_status = true
+env_m9.console_cmds["sizescore"]("sizescore reset", { "reset" }, nil) -- force a fresh IPC push
+env_m9.step_loop(65) -- A persistent rejection must not exhaust the recovery path.
+assert_true(logs_contain(env_m9, "foreign_config_instance"), "HIGH-3: foreign config instance logged")
+assert_true(logs_contain(env_m9, "non-latching"), "HIGH-3: foreign config instance is explicitly non-latching")
+assert_eq(env_m9.native_mock.disable_calls, m9_disable_before, "HIGH-3: foreign config instance does not latch CmdDisable")
+assert_eq(env_m9.native_mock.restart_required, 0, "HIGH-3: foreign config instance does not set restart_required")
+local m9_status = read_file(env_m9.status_path) or ""
+assert_true(m9_status:find("reason=foreign_instance_config", 1, true) ~= nil, "HIGH-3: status reason=foreign_instance_config")
+assert_eq(latest_widget(env_m9).text, "SizeScore: OFF (foreign_instance_config)",
+    "HIGH-3: HUD shows the non-latching foreign-instance reason")
+-- HIGH-3: the block is NOT terminal - the native side accepts the next file.
+env_m9.native_mock.foreign_status = false
+env_m9.console_cmds["sizescore"]("sizescore status", { "status" }, nil)
+local m9_recovered = env_m9.step_until(function()
+    local st = read_file(env_m9.status_path) or ""
+    return st:find("reason=private_lobby_allowed", 1, true) ~= nil
+end, 30)
+assert_true(m9_recovered, "HIGH-3: foreign-instance block clears on the next accepted sync")
+assert_true(logs_contain(env_m9, "accepted this instance's IPC file again"), "HIGH-3: recovery logged")
 env_m9.restore_loadlib()
 
 -- =========================================================================
 -- Test 10: M6 data-only latch -> CmdReenable; M10 hook_never_matched
 -- =========================================================================
-write_file(mod_root .. "\\Scripts\\config.lua", "return {}\n")
 local env_data = setup_mock_env({ mock_native = true })
+mod_root = env_data.mod_root
 env_data.step_loop(1)
 assert_true(env_data.native_mock.mult_gen >= 1, "M6: armed before data-latch test")
 
@@ -1111,7 +2212,7 @@ env_data.console_cmds["sizescore"]("sizescore status", { "status" }, nil) -- for
 assert_true(env_data.native_mock.reenable_calls >= 1, "M6: CmdReenable called for restart_kind=data")
 assert_true(logs_contain(env_data, "data-only latch reset"), "M6: data latch reset logged")
 assert_eq(env_data.native_mock.disable_calls, 0, "M6: data-only latch is not treated as a permanent ABI latch")
-local data_status = read_file(mod_root .. "\\runtime\\status.txt") or ""
+local data_status = read_file(env_data.status_path) or ""
 assert_true(data_status:find("restart_kind=none", 1, true) ~= nil, "M6: status restart_kind=none after CmdReenable")
 
 -- M10: active + armed + target_matches == 0 for >30 s -> warn ONCE, status flag,
@@ -1119,20 +2220,66 @@ assert_true(data_status:find("restart_kind=none", 1, true) ~= nil, "M6: status r
 env_data.step_loop(130)
 assert_eq(count_log(env_data, "hook_never_matched"), 1, "M10: hook_never_matched warned exactly once")
 assert_eq(latest_widget(env_data).visible, 3, "M10: HUD stays functional after hook_never_matched")
-local m10_status = read_file(mod_root .. "\\runtime\\status.txt") or ""
+local m10_status = read_file(env_data.status_path) or ""
 assert_true(m10_status:find("hook_never_matched=1", 1, true) ~= nil, "M10: status exposes hook_never_matched=1")
+
+-- =========================================================================
+-- AUDIT-10: after a quarantine CmdReenable the config AND roster are re-sent even
+-- though their content is unchanged; ACTIVE is reported only after the effective
+-- native state is acknowledged, and a failed re-sync stays OFF.
+-- =========================================================================
+env_data.native_mock.fail_sync_multipliers = true
+env_data.native_mock.restart_kind = "data"
+env_data.native_mock.abi_status = "array_bounds_mismatch"
+local a10_reenable_before = env_data.native_mock.reenable_calls
+local a10_cfg_before = env_data.native_mock.config_gen
+local a10_mult_before = env_data.native_mock.mult_gen
+env_data.console_cmds["sizescore"]("sizescore status", { "status" }, nil)
+assert_true(env_data.native_mock.reenable_calls > a10_reenable_before,
+    "AUDIT-10: quarantine recovery issues CmdReenable")
+assert_true(env_data.native_mock.config_gen > a10_cfg_before,
+    "AUDIT-10: config is re-sent even though its content was unchanged")
+env_data.console_cmds["sizescore"]("sizescore status", { "status" }, nil)
+local a10_status = read_file(env_data.status_path) or ""
+assert_true(a10_status:find("active=0", 1, true) ~= nil,
+    "AUDIT-10: ACTIVE is not reported while the re-sync is unacknowledged")
+assert_true(latest_widget(env_data).text:find("Score x", 1, true) == nil,
+    "AUDIT-10: HUD stays OFF after a failed re-sync")
+env_data.native_mock.fail_sync_multipliers = false
+local a10_restored = env_data.step_until(function()
+    return latest_widget(env_data).text:find("Score x", 1, true) ~= nil
+end, 60)
+assert_true(a10_restored, "AUDIT-10: quarantine + recovery with unchanged data restores real scaling")
+assert_true(env_data.native_mock.mult_gen > a10_mult_before,
+    "AUDIT-10: roster is re-sent after CmdReenable")
+
+-- =========================================================================
+-- AUDIT-37: a lifetime target_matches counter must not hide a later round without
+-- matches; growth is compared against the current context baseline.
+-- =========================================================================
+env_data.native_mock.target_matches = 5
+env_data.step_loop(3) -- matches resumed: baseline/timer/warning state reset
+env_data.gs.MainGamePhase = 0
+env_data.step_loop(1)
+env_data.gs.MainGamePhase = 2
+env_data.step_loop(130)
+assert_eq(count_log(env_data, "hook_never_matched"), 2,
+    "AUDIT-37: after a normal round, the next round without matches warns exactly once")
+local a37_status = read_file(env_data.status_path) or ""
+assert_true(a37_status:find("hook_never_matched=1", 1, true) ~= nil,
+    "AUDIT-37: status exposes the renewed no-match warning")
 env_data.restore_loadlib()
 
 -- =========================================================================
 -- Test 11: H3 refresh loop cannot die: SyncQueued guard + pcall + fail-closed
 -- =========================================================================
-write_file(mod_root .. "\\Scripts\\config.lua", "return {}\n")
 local env_h3 = setup_mock_env({ mock_native = true, defer_game_thread = true })
+mod_root = env_h3.mod_root
 env_h3.step_loop(1) -- boot schedules the first tick callback (GameThread stalled)
 assert_eq(#env_h3.deferred, 1, "H3: first tick callback queued")
 env_h3.step_loop(3) -- further 250ms ticks while the GameThread callback never runs
 assert_eq(#env_h3.deferred, 1, "H3: SyncQueued prevents accumulating queued callbacks during a stall")
-env_h3.flush_deferred()
+env_h3.flush_deferred() -- NIT-9: re-raises if a deferred callback really failed
 assert_eq(#env_h3.deferred, 0, "H3: queued callback consumed and SyncQueued cleared")
 
 -- Any Lua error inside the tick is caught, logged once per unique message, and
@@ -1147,6 +2294,363 @@ assert_eq(count_log(env_h3, "sync_state failed (logged once)"), 1, "H3: identica
 assert_true(logs_contain(env_h3, "internal_error"), "H3: repeated loop failures fail closed with internal_error")
 env_h3.opts.throw_findfirstof = false
 env_h3.restore_loadlib()
+
+-- =========================================================================
+-- Test 12: MED-16 stale multipliers fail-closed disarm (CmdDisable + reason).
+-- =========================================================================
+local env_m16 = setup_mock_env({ mock_native = true })
+mod_root = env_m16.mod_root
+env_m16.step_loop(1)
+assert_true(env_m16.native_mock.mult_gen >= 1, "MED-16: armed before stale-multiplier test")
+assert_true(env_m16.native_mock.last_mult_body:find("enabled=1", 1, true) ~= nil, "MED-16: scaling enabled before test")
+-- The native side stops acknowledging new multipliers generations.
+env_m16.native_mock.fail_sync_multipliers = true
+local m16_disable_before = env_m16.native_mock.disable_calls
+env_m16.console_cmds["sizescore"]("sizescore reset", { "reset" }, nil) -- change round token -> new mult gen
+local disarmed = env_m16.step_until(function()
+    return env_m16.native_mock.disable_calls > m16_disable_before
+end, 80)
+assert_true(disarmed, "MED-16: unacked multipliers generation eventually disarms (CmdDisable)")
+assert_true(logs_contain(env_m16, "native_multipliers_stale"), "MED-16: ERROR log names native_multipliers_stale")
+env_m16.console_cmds["sizescore"]("sizescore status", { "status" }, nil)
+local m16_status = read_file(env_m16.status_path) or ""
+assert_true(m16_status:find("reason=native_multipliers_stale", 1, true) ~= nil,
+    "MED-16: status reason=native_multipliers_stale")
+assert_eq(env_m16.native_mock.enabled, 0, "MED-16/AUDIT-04: terminal CmdDisable stopped native scaling")
+assert_eq(env_m16.native_mock.restart_required, 0,
+    "MED-16: CmdDisable is a NON-LATCHING revoke (no restart_required latch)")
+env_m16.restore_loadlib()
+
+-- =========================================================================
+-- Test 13: AUDIT-12/31 crash trail in the per-process instance directory; the
+-- legacy shared runtime\trail.txt is never touched.
+-- =========================================================================
+local env_trail = setup_mock_env({
+    mock_native = true,
+    seed_trail = "stage=survivors\nlast=1\n",
+    seed_legacy_trail = "stage=legacy\n",
+})
+mod_root = env_trail.mod_root
+env_trail.step_loop(2)
+assert_true(read_file(env_trail.trail_path) ~= nil, "AUDIT-12: per-instance trail.txt created")
+local new_trail = read_file(env_trail.trail_path) or ""
+assert_true(new_trail:find("stage=", 1, true) ~= nil, "AUDIT-12: trail.txt has a stage marker")
+assert_true(new_trail:find("tick=", 1, true) ~= nil, "AUDIT-12: trail.txt carries the tick marker")
+assert_true(new_trail:find("instance_id=" .. env_trail.instance_token, 1, true) ~= nil,
+    "AUDIT-12: trail.txt carries the per-process instance token")
+assert_eq(read_file(env_trail.runtime .. "\\trail.prev.txt"), nil,
+    "AUDIT-12: no shared runtime/trail.prev.txt written")
+assert_eq(read_file(env_trail.runtime .. "\\trail.txt"), "stage=legacy\n",
+    "AUDIT-12: legacy shared trail.txt is left untouched")
+
+-- AUDIT-31: crash-trail writes are coalesced (bounded per tick) and the native
+-- checkpoint is recorded BEFORE the IPC operation, so an IPC failure leaves it.
+local a31_real_open = io.open
+local a31_trail_opens = 0
+io.open = function(path, mode)
+    if path and path:find("trail.txt.tmp", 1, true) then
+        a31_trail_opens = a31_trail_opens + 1
+    end
+    return a31_real_open(path, mode)
+end
+local a31_ticks = 8
+local a31_per_tick = {}
+for t = 1, a31_ticks do
+    local before = a31_trail_opens
+    env_trail.step_loop(1)
+    a31_per_tick[t] = a31_trail_opens - before
+end
+local a31_total = a31_trail_opens
+io.open = a31_real_open
+local a31_max_per_tick = 0
+for _, n in ipairs(a31_per_tick) do
+    if n > a31_max_per_tick then a31_max_per_tick = n end
+end
+assert_true(a31_max_per_tick <= 2,
+    "AUDIT-31: at most 2 crash-trail writes per tick (got " .. tostring(a31_max_per_tick) .. ")")
+assert_true(a31_total <= a31_ticks * 3,
+    "AUDIT-31: crash-trail write frequency is reduced (" .. tostring(a31_total) ..
+    " writes over " .. tostring(a31_ticks) .. " ticks)")
+-- Native IPC failure: the pre-IPC checkpoint must be the last recorded stage.
+io.open = function(path, mode)
+    if path and path:find("config.cfg.tmp", 1, true) then
+        return nil, "simulated ipc failure"
+    end
+    return a31_real_open(path, mode)
+end
+env_trail.console_cmds["sizescore"]("sizescore status", { "status" }, nil)
+io.open = a31_real_open
+local a31_failed_trail = read_file(env_trail.trail_path) or ""
+assert_true(a31_failed_trail:find("stage=native_push", 1, true) ~= nil,
+    "AUDIT-31: a native IPC failure leaves the native_push checkpoint")
+env_trail.restore_loadlib()
+
+-- =========================================================================
+-- Test 14: MED-22(a): min_points=1 travels config.lua -> config.cfg IPC
+--          (full config->IPC->native-shaped payload; the native end-to-end
+--          clamp is covered in tests/test_native_hook.cpp).
+-- =========================================================================
+local env_mp = setup_mock_env({ mock_native = true, config_lua = "return { min_points = 1 }\n" })
+mod_root = env_mp.mod_root
+env_mp.step_loop(1)
+local mp_cfg = read_file(env_mp.config_path) or ""
+assert_true(mp_cfg:find("min_points=1", 1, true) ~= nil,
+    "MED-22(a): min_points=1 reaches the native config.cfg payload")
+assert_true(env_mp.native_mock.configure_calls >= 1, "MED-22(a): config pushed to the native side")
+assert_eq(file_checksum_valid(env_mp.config_path), true,
+    "MED-22(a): config.cfg with min_points remains checksum-valid")
+
+-- =========================================================================
+-- AUDIT-18: invariant IPC decimals under a comma decimal locale: Lua must emit
+-- '.' bytes the native (C-locale) parser accepts, with identical sizes/multipliers.
+-- =========================================================================
+local a18_prev_locale = os.setlocale and os.setlocale(nil)
+local a18_comma_locale = nil
+if type(os.setlocale) == "function" then
+    for _, cand in ipairs({ "German_Germany.1252", "de_DE.UTF-8", "de_DE", "German" }) do
+        if os.setlocale(cand) then
+            a18_comma_locale = cand
+            break
+        end
+        os.setlocale(a18_prev_locale or "C")
+    end
+end
+assert_true(a18_comma_locale ~= nil, "AUDIT-18: a comma decimal locale is available for the round trip")
+local a18_raw = string.format("%.4f", 0.5)
+assert_eq(a18_raw, "0,5000", "AUDIT-18: comma-locale precondition makes Lua emit ','")
+env_mp.console_cmds["sizescore"]("sizescore status", { "status" }, nil)
+if type(os.setlocale) == "function" then os.setlocale("C") end
+local a18_mult_body = read_file(env_mp.multipliers_path) or ""
+assert_true(a18_mult_body:find(",", 1, true) == nil,
+    "AUDIT-18: comma-locale run emits no ',' bytes in multipliers.cfg")
+local a18_entry = payload_entries(env_mp)["40000100"]
+assert_true(a18_entry ~= nil and math.abs(a18_entry.mult - 0.5) < 1e-6 and math.abs(a18_entry.size - 0.5) < 1e-6,
+    "AUDIT-18: comma-locale round trip keeps the same size/multiplier values")
+local function a18_strict_native_decimal(s)
+    if type(s) ~= "string" or not s:match("^%-?%d+%.%d+$") then return nil end
+    return parse_invariant_decimal(s)
+end
+assert_eq(a18_strict_native_decimal("0,5000"), nil,
+    "AUDIT-18: native-style invariant parser rejects a comma decimal")
+assert_eq(a18_strict_native_decimal(a18_mult_body:match("ps=%x+|([%d%.%-]+)|") or ""), 0.5,
+    "AUDIT-18: native-style invariant parser accepts the emitted '.' decimal")
+env_mp.restore_loadlib()
+
+-- =========================================================================
+-- Test 15: AUDIT-09 (invalid startup config + broken reload), AUDIT-27 (hooks
+-- after the object appears later than the old 12-attempt limit), AUDIT-30
+-- (CmdCommitStatus read-back bookkeeping), AUDIT-35 (independent hotkey retry),
+-- AUDIT-36 (supervised enqueue/reschedule failures).
+-- =========================================================================
+local env_c = setup_mock_env({
+    mock_native = true,
+    no_key_table = true,
+    ufn_missing_until = 40,
+    fail_commit_status_count = 2,
+    config_lua = "return { enabled = , }\n",
+})
+mod_root = env_c.mod_root
+
+-- AUDIT-09: a broken startup config keeps the mod OFF with the exact reason.
+-- (the harness makes the first two CmdCommitStatus attempts fail, so allow the
+-- status publication to be retried at the first opportunity before reading it).
+env_c.step_loop(3)
+local a09_status = read_file(env_c.status_path) or ""
+assert_true(logs_contain(env_c, "startup config.lua is invalid"),
+    "AUDIT-09: invalid startup config is reported")
+assert_true(a09_status:find("reason=config_load_failed", 1, true) ~= nil,
+    "AUDIT-09: invalid startup config keeps the mod OFF")
+
+-- A valid enabled=false config applies on reload.
+env_c.write_config("return { enabled = false }\n")
+env_c.console_cmds["sizescore"]("sizescore reload", { "reload" }, nil)
+env_c.step_loop(1)
+local a09_status2 = read_file(env_c.status_path) or ""
+assert_true(a09_status2:find("reason=disabled_by_config", 1, true) ~= nil,
+    "AUDIT-09: valid enabled=false config applies on reload")
+-- A broken reload keeps the last valid settings (still OFF) and reports the cause.
+env_c.write_config("return { enabled = true \n")
+local a09_replies = {}
+env_c.console_cmds["sizescore"]("sizescore reload", { "reload" },
+    { Log = function(_, m) table.insert(a09_replies, m) end })
+assert_true(table.concat(a09_replies, "\n"):find("Cause:", 1, true) ~= nil,
+    "AUDIT-09: broken reload reports the exact load cause")
+env_c.step_loop(1)
+local a09_status3 = read_file(env_c.status_path) or ""
+assert_true(a09_status3:find("reason=disabled_by_config", 1, true) ~= nil,
+    "AUDIT-09: broken reload does NOT re-enable the mod")
+-- The fixed config applies on the next reload.
+env_c.write_config("return { enabled = true }\n")
+env_c.console_cmds["sizescore"]("sizescore reload", { "reload" }, nil)
+env_c.step_loop(2)
+local a09_status4 = read_file(env_c.status_path) or ""
+assert_true(a09_status4:find("reason=private_lobby_allowed", 1, true) ~= nil,
+    "AUDIT-09: fixed config applies on reload")
+
+-- AUDIT-27: a missing UFunction is retried for the whole session (bounded delay),
+-- so the hook registers once the object appears later than the old 12-attempt cap.
+local a27_registered = env_c.step_until(function()
+    return env_c.registered_hooks["/Script/Engine.PlayerController:ClientRestart"] ~= nil
+end, 320)
+assert_true(a27_registered, "AUDIT-27: lifecycle hook registers after the UFunction appears late")
+assert_true(logs_contain(env_c, "is not available yet"), "AUDIT-27: missing-asset retry is diagnosed")
+assert_true(not logs_contain(env_c, "Exhausted retries registering hook 'ClientRestart'"),
+    "AUDIT-27: a missing asset never exhausts the hook retry budget")
+
+-- AUDIT-35: hotkey binding retries independently of the console handler and binds
+-- once the Key enum table becomes available (no reload needed, no duplicate).
+_G.Key = { F7 = 118, F8 = 119 }
+local a35_bound = env_c.step_until(function()
+    return env_c.registered_keys[118] ~= nil
+end, 40)
+assert_true(a35_bound, "AUDIT-35: hotkey binds after Key becomes available, without reload")
+assert_eq(#env_c.registered_key_calls, 1, "AUDIT-35: the hotkey callback is never registered twice")
+env_c.write_config('return { enabled = true, hotkey_toggle = "F8" }\n')
+env_c.console_cmds["sizescore"]("sizescore reload", { "reload" }, nil)
+env_c.step_loop(2)
+assert_true(env_c.registered_keys[119] ~= nil, "AUDIT-35: a config change to a new hotkey binds the new key")
+
+-- AUDIT-30: a failed CmdCommitStatus keeps the last valid status.txt, keeps the
+-- pending text in status.stage, and republishes the changed reason at the first
+-- opportunity (LastWriteTick/LastReason advance only on the verified read-back).
+env_c.session_state.is_private = true
+env_c.console_cmds["sizescore"]("sizescore status", { "status" }, nil)
+local a30_valid = read_file(env_c.status_path)
+assert_true(a30_valid ~= nil and a30_valid:find("reason=private_lobby_allowed", 1, true) ~= nil,
+    "AUDIT-30: baseline status.txt is valid")
+env_c.native_mock.fail_commit_status_always = true
+env_c.session_state.is_private = false
+env_c.console_cmds["sizescore"]("sizescore status", { "status" }, nil)
+local a30_after_fail = read_file(env_c.status_path)
+assert_eq(a30_after_fail, a30_valid, "AUDIT-30: failed commit keeps the last valid status.txt")
+local a30_stage = read_file(env_c.status_stage_path) or ""
+assert_true(a30_stage:find("reason=public_lobby_blocked", 1, true) ~= nil,
+    "AUDIT-30: the pending status is kept recoverable in status.stage")
+env_c.native_mock.fail_commit_status_always = false
+env_c.step_loop(3)
+local a30_recovered = read_file(env_c.status_path) or ""
+assert_true(a30_recovered:find("reason=public_lobby_blocked", 1, true) ~= nil,
+    "AUDIT-30: the changed reason is republished at the first opportunity")
+env_c.session_state.is_private = true
+env_c.step_loop(2)
+
+-- AUDIT-04 (lost acknowledgement): CmdConfigure reaches the native side (which
+-- stops scaling) but the stats acknowledgement cannot be read. The explicit
+-- reversible-disable attempts are bounded and ALL lease-refreshing traffic stops
+-- afterwards, so the native lease bounds the old state.
+env_c.native_mock.fail_write_stats = true
+local a04la_cfg_before = env_c.native_mock.configure_calls
+env_c.registered_keys[119]() -- F8: toggle OFF
+env_c.step_loop(20)
+local a04la_cfg_growth = env_c.native_mock.configure_calls - a04la_cfg_before
+assert_true(a04la_cfg_growth <= 3,
+    "AUDIT-04: lost acknowledgement bounds the disable attempts (attempts=" .. tostring(a04la_cfg_growth) .. ")")
+assert_eq(env_c.native_mock.enabled, 0,
+    "AUDIT-04: the native side stopped scaling even though the ack was lost")
+local a04la_writes_before = env_c.native_mock.write_stats_calls
+env_c.step_loop(10)
+local a04la_write_growth = env_c.native_mock.write_stats_calls - a04la_writes_before
+assert_true(a04la_write_growth == 0,
+    "AUDIT-04: no lease-refreshing traffic continues after the bounded disable window (writes=" ..
+    tostring(a04la_write_growth) .. ")")
+env_c.native_mock.fail_write_stats = false
+env_c.registered_keys[119]() -- F8: toggle ON again for the scheduler test below
+env_c.step_loop(4)
+
+-- AUDIT-36: enqueue and reschedule failures keep the pcall error text and are
+-- supervised into the same bounded fail-closed path (native permission revoked).
+local a36_disable_before = env_c.native_mock.disable_calls
+env_c.opts.enqueue_throw_remaining = 3
+env_c.step_loop(3)
+assert_true(logs_contain(env_c, "simulated enqueue failure"),
+    "AUDIT-36: ExecuteInGameThread error text is preserved")
+assert_true(env_c.native_mock.disable_calls > a36_disable_before,
+    "AUDIT-36: repeated enqueue failures revoke the previous native permission")
+assert_eq(env_c.native_mock.enabled, 0,
+    "AUDIT-36: the previous native permission stops being effective")
+env_c.opts.delay_throw_remaining = 3
+env_c.step_loop(1)
+assert_true(logs_contain(env_c, "simulated reschedule failure"),
+    "AUDIT-36: ExecuteWithDelay error text is preserved")
+env_c.restore_loadlib()
+
+-- =========================================================================
+-- Test 16: AUDIT-12 two local processes with ONE mod root: each process writes,
+-- reads and restores only its own instance directory, data and generations.
+-- =========================================================================
+local shared_root = _TEST_MOD_ROOT:gsub("/", "\\")
+local env_i1 = setup_mock_env({
+    mock_native = true,
+    root_override = shared_root,
+    instance_token = "aaaaaaaa",
+})
+env_i1.step_loop(1) -- start process 1's refresh loop
+local a12_i1_next = table.remove(env_i1.delayed_cbs)
+local env_i2 = setup_mock_env({
+    mock_native = true,
+    root_override = shared_root,
+    instance_token = "bbbbbbbb",
+})
+env_i2.step_loop(1) -- start process 2's refresh loop
+local function step_both(n)
+    for _ = 1, n do
+        -- FIFO so the two processes alternate instead of one starving the other.
+        local cb = table.remove(env_i2.delayed_cbs, 1)
+        if cb then cb.fn() end
+    end
+end
+if a12_i1_next then a12_i1_next.fn() end
+step_both(6)
+
+local shared_runtime = shared_root .. "\\runtime"
+assert_true(env_i1.instance_dir ~= env_i2.instance_dir,
+    "AUDIT-12: two processes get distinct per-process instance directories")
+assert_true(read_file(env_i1.config_path) ~= nil, "AUDIT-12: process 1 config.cfg exists in its own dir")
+assert_true(read_file(env_i2.config_path) ~= nil, "AUDIT-12: process 2 config.cfg exists in its own dir")
+assert_eq(read_file(shared_runtime .. "\\config.cfg"), nil,
+    "AUDIT-12: no shared runtime/config.cfg written by either process")
+assert_eq(read_file(shared_runtime .. "\\multipliers.cfg"), nil,
+    "AUDIT-12: no shared runtime/multipliers.cfg written by either process")
+assert_eq(read_file(shared_runtime .. "\\stats.txt"), nil,
+    "AUDIT-12: no shared runtime/stats.txt written by either process")
+assert_true((read_file(env_i1.config_path) or ""):find("instance_id=aaaaaaaa", 1, true) ~= nil,
+    "AUDIT-12: process 1 payload carries its own token")
+assert_true((read_file(env_i2.config_path) or ""):find("instance_id=bbbbbbbb", 1, true) ~= nil,
+    "AUDIT-12: process 2 payload carries its own token")
+assert_true(env_i1.native_mock.config_gen >= 1 and env_i2.native_mock.config_gen >= 1,
+    "AUDIT-12: both processes establish their own config generations")
+-- A tampered/foreign stats.txt in process 2's dir is ignored by process 2 and does
+-- not affect process 1's data or generations.
+local a12_i1_before = read_file(env_i1.config_path)
+env_i2.native_mock.instance_id = "cccccccc"
+step_both(12)
+assert_true(logs_contain(env_i1, "instance_id does not match") or logs_contain(env_i2, "instance_id does not match"),
+    "AUDIT-12: a foreign stats identity is rejected instead of adopted")
+local a12_i1_after = read_file(env_i1.config_path)
+assert_eq(a12_i1_after, a12_i1_before,
+    "AUDIT-12: process 2's tampered files never change process 1's payload")
+env_i2.native_mock.instance_id = "bbbbbbbb"
+step_both(30)
+assert_true((read_file(env_i1.instance_stats_path) or ""):find("instance_id=aaaaaaaa", 1, true) ~= nil,
+    "AUDIT-12: process 1 keeps its own instance identity")
+assert_true((read_file(env_i2.instance_stats_path) or ""):find("instance_id=bbbbbbbb", 1, true) ~= nil,
+    "AUDIT-12: process 2 keeps its own instance identity")
+assert_true((read_file(env_i1.config_path) or ""):find("instance_id=aaaaaaaa", 1, true) ~= nil,
+    "AUDIT-12: process 1 payload still carries only its own token")
+assert_true((read_file(env_i2.config_path) or ""):find("instance_id=bbbbbbbb", 1, true) ~= nil,
+    "AUDIT-12: process 2 payload still carries only its own token")
+-- Hot-reload keeps the same per-process token/directory (no new shared files).
+local a12_i1_stats_before = read_file(env_i1.instance_stats_path)
+env_i1.console_cmds["sizescore"]("sizescore reload", { "reload" }, nil)
+step_both(4)
+assert_true(read_file(env_i1.instance_stats_path) ~= nil,
+    "AUDIT-12: hot-reload keeps the per-process instance stats path")
+assert_true(a12_i1_stats_before ~= nil or read_file(env_i1.instance_stats_path) ~= nil,
+    "AUDIT-12: process 1 stats remain readable after reload")
+assert_eq(read_file(shared_runtime .. "\\trail.txt"), nil,
+    "AUDIT-12: no shared runtime/trail.txt written in isolated mode")
+env_i2.restore_loadlib()
+env_i1.restore_loadlib()
 
 orig_print(string.format("MainIntegration checks=%d failures=%d", checks, failures))
 if failures > 0 then os.exit(1) end

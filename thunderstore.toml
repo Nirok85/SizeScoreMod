@@ -1,17 +1,36 @@
 # Thunderstore package definition for SizeScoreMod.
 #
-# Build:   tcli build
-# Publish: tcli publish --token <service-account token>
-# (bump versionNumber in both [package] here and Mod/SizeScoreMod/config_defaults.lua's
-#  release notes when shipping a new version)
+# Release workflow: see thunderstore/PUBLISHING.md. Do not run `tcli build` or
+# `tcli publish` by hand; use thunderstore/publish.ps1, which builds from an
+# explicit staged release whitelist (findings 19/20):
+#
+#   .\native\build.bat                      # staged DLL+manifest pair, atomic commit
+#   .\thunderstore\publish.ps1 -Check       # local verification, builds + validates the ZIP
+#   .\thunderstore\publish.ps1 -Build       # same, keeps the validated ZIP (local build)
+#   .\thunderstore\publish.ps1              # local checks + account + upload validated ZIP
+#
+# SINGLE VERSION SOURCE: SIZESCORE_MOD_VERSION in native/build.bat. It is
+# embedded in the DLL and mirrored here (versionNumber), in size_math.lua
+# M.VERSION, the newest CHANGELOG.md release heading and tests/run_tests.py
+# EXPECTED_VERSION. publish.ps1 refuses to build/publish when any mirror or the
+# DLL-embedded marker is missing or disagrees.
+#
+# The [[build.copy]] source below is a reserved staging path, not the mod tree.
+# publish.ps1 builds from an immutable temporary staging directory containing
+# exactly the release whitelist (enabled.txt, Scripts/config.lua template,
+# Scripts/config_defaults.lua, Scripts/main.lua, Scripts/size_math.lua,
+# bin/SizeScoreHook.dll, bin/SizeScoreHook.sha256, icon, README). Pointing this
+# at ./Mod/SizeScoreMod would package runtime diagnostics, local scripts and any
+# other local file, so publish.ps1 rejects that and a bare `tcli build` here
+# fails loudly instead of shipping the wrong files.
 [config]
 schemaVersion = "0.0.1"
 
 [package]
 namespace = "goodteam"
 name = "SizeScoreMod"
-versionNumber = "1.1.1"
-description = "Watch points scale with the hider's body size: small hiders are worth less, big ones more. Native UE4SS pre-hook, host-side, private lobbies only."
+versionNumber = "1.1.3"
+description = "Scales watch points by hider size on the host in private lobbies that allow mods. Requires RE-UE4SS v4.0.0. See the README for manual installation."
 websiteUrl = "https://github.com/Nirok85/SizeScoreMod"
 containsNsfwContent = false
 
@@ -24,7 +43,7 @@ readme = "./thunderstore/README.md"
 outdir = "./thunderstore/build"
 
 [[build.copy]]
-source = "./Mod/SizeScoreMod"
+source = "./thunderstore/build/package/mod"
 target = "mod"
 
 [publish]

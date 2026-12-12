@@ -1,0 +1,439 @@
+SizeScoreMod defect audit
+2026-12-12 | v1.1.2 working tree | Git HEAD fc2013f with local changes
+D:\antigravity\mecca\SizeScoreMod
+
+37 findings, ordered by severity and then by impact within each severity.
+3 critical | 10 high | 16 medium | 8 low
+
+Scope and verification
+----------------------
+Reviewed the Lua runtime, scoring math, configuration, native hook and DLL
+interface, installer and recovery, build and release checks, Thunderstore
+packaging, tests, and user documentation. Earlier audit reports were used as
+leads. The findings below refer to the current working tree.
+
+The existing test suite exited 0 against the local game directory. It passed
+182 Lua math checks, 223 Lua integration checks, 29 native scenarios, 5 mock
+UE4SS registration modes, the installed UE4SS.dll export check, and 18
+installer scenarios. Additional probes used disposable Windows install
+fixtures, the project's Lua mocks, the real C++ hook in a standalone test
+process, and an offline Thunderstore build. The publisher check used a mocked
+account response. Live gameplay, multi-process gameplay timing, and a real
+Thunderstore upload were outside the verification performed.
+
+"Reproduced" identifies an observed failure in those checks. "Source review"
+identifies a defect or conditional failure established from the code. Line
+numbers are relative to the project root and refer to this snapshot.
+
+CRITICAL
+--------
+
+01. Uninstall can delete the only installation after an interrupted write probe
+    Install-SizeScoreMod.ps1:401-432, 509-545, 625-627
+    The write probe renames the entire installed tree to a .renamecheck
+    directory. If interrupted after the rename, that directory can hold the
+    only copy. Uninstall skips it during recovery and deletes it recursively.
+    Reproduced | With the target missing and the only custom config in a
+    .renamecheck directory, uninstall returned 0 and deleted it without a backup.
+    Fix | Use a disposable directory for permission checks. Recover or preserve
+    existing .renamecheck trees before uninstall can perform cleanup.
+
+02. Cleanup deletes surviving transaction backups with distinct user data
+    Install-SizeScoreMod.ps1:546-619, 954-967
+    Uninstall backs up config.lua from the selected target, then purges every
+    other .backup directory. Install also purges older backups after a
+    successful swap. Any of them can hold settings or files absent from the
+    selected tree. README.en.md:456-459 promises to keep the remaining backups.
+    Reproduced | A valid target with the template config plus a backup with a
+    custom config returned 0 on uninstall. Both copies were removed and no
+    config archive was created.
+    Fix | Retire only the current transaction's verified backup. Preserve
+    prior and incomplete backups for recovery unless their contents are saved.
+
+03. Install replaces and deletes an unrecognized folder named SizeScoreMod
+    Install-SizeScoreMod.ps1:639-656, 795-812, 896-898, 954-959
+    Upgrade probes, moves, and deletes any target with the right directory
+    name. Only uninstall checks for an existing installation's markers.
+    Reproduced | An ordinary folder containing only a unique text file was
+    replaced by a fresh install and its file was lost. The installer returned 0.
+    Fix | Validate ownership before probing or moving an existing target.
+    Preserve unrecognized trees and explicitly defined user-owned content.
+
+HIGH
+----
+
+04. A rejected disable command can leave native scoring active indefinitely
+    Mod/SizeScoreMod/Scripts/main.lua:1808-1817, 1986-2067, 2070-2155, 2465-2473
+    native/SizeScoreHook.cpp:2242-2269, 2355-2373
+    When native config rejects a disable, the file write still counts as a
+    success. Each retry sets a shared backoff that prevents the multiplier
+    command from running. The stale-multiplier watchdog never starts when
+    that command cannot run. Native retains its last accepted enabled state.
+    Reproduced | After toggling OFF with persistent config rejection, 160
+    refresh ticks produced 14 config attempts, zero multiplier attempts, and
+    zero CmdDisable calls. The last accepted native flag stayed at 1.
+    Fix | Make disarm independent of file writes and the shared backoff. Bound
+    how long an acknowledged active state can survive any failed disable.
+
+05. Authority loss suppresses the native disable update
+    Mod/SizeScoreMod/Scripts/main.lua:2020-2024, 2070-2073, 2350-2372, 2439-2473
+    Both IPC senders return when HasAuthority is false, including for a
+    disable. The native callback has no live authority check and can stay
+    armed with the old roster after the Lua state switches to client mode.
+    Reproduced | The host-to-client fixture reported not_authority for 160
+    refresh ticks with zero native config, roster, or disable calls.
+    Fix | Explicitly revoke the previous native state on authority loss and
+    world teardown. Clear the old roster and invalidate both acknowledgments.
+
+06. A failed ABI recheck reports abi_ok=0 while native scaling continues
+    native/SizeScoreHook.cpp:760-768, 1475-1486, 1572-1578, 2622-2630, 2323-2336
+    The soft failure updates the health flag without clearing the previously
+    verified config. The frame processor and multiplier command can still
+    treat those old parameters as valid.
+    Reproduced | In the native harness, marking the ABI unusable with an
+    enabled snapshot left enabled=1 and scaled 45 points to 22.
+    Fix | Invalidate native enablement and the verified parameter snapshot
+    together. Arm only after a successful recheck and a current roster commit.
+
+07. Unknown network mode can pass the default offline-only policy
+    Mod/SizeScoreMod/Scripts/main.lua:1289-1302, 1442-1470, 2381-2388
+    Mod/SizeScoreMod/Scripts/size_math.lua:501-553
+    Three empty reads, authority and one reported player are accepted as
+    offline even when the network mode is unknown. A listen server can meet
+    those observations before peers or session metadata become visible.
+    Reproduced | One player, missing network mode and no session eventually
+    produced active=1 and offline_local_authority with default settings.
+    Fix | Require a positive standalone signal for the default offline path.
+    Keep unverifiable sessions off unless the user has opted in.
+
+08. Malformed privacy text can be accepted as private
+    Mod/SizeScoreMod/Scripts/main.lua:1338-1363
+    Mod/SizeScoreMod/Scripts/size_math.lua:556-563
+    The fallback checks whether converted text contains the substring true.
+    An unrecognized value can therefore pass the default privacy gate.
+    Reproduced | The IsPrivate text untrue yielded private_lobby_allowed and
+    active=1.
+    Fix | Accept the typed boolean or exact supported serialized values. Send
+    an unknown value to privacy_unknown_blocked.
+
+09. Reloading a broken user config can turn a disabled mod back on
+    Mod/SizeScoreMod/Scripts/main.lua:99-123, 2442-2446, 2750-2770
+    A parse/load error or non-table return drops all user overrides. Reload
+    installs the enabled defaults and reports that config was reloaded.
+    Reproduced | A valid enabled=false config gave active=0. Reloading a copy
+    with a missing closing brace changed it to active=1.
+    Fix | Reject the reload, retain the last valid settings and report the
+    actual error. Define a safe startup policy for an invalid user file.
+
+10. Clearing a data quarantine can leave the native hook permanently idle
+    native/SizeScoreHook.cpp:780-789, 2715-2729
+    Mod/SizeScoreMod/Scripts/main.lua:658-725, 1834-1889, 2029-2032, 2092-2094
+    CmdReenable clears quarantine but leaves enabled=0. Lua retains both
+    acknowledged payload signatures and skips rewriting unchanged inputs,
+    even while the HUD and status report active.
+    Reproduced | Native reported restart_required=0 and enabled=0 after
+    CmdReenable. Lua reported active=1 and sent zero replacement config or
+    roster updates after its mock reenable, across 80 additional ticks.
+    Fix | Invalidate enablement and roster acknowledgments on quarantine entry
+    and recovery. Report active after both native updates are acknowledged.
+
+11. An empty roster can preserve the previous round's players and carry
+    native/SizeScoreHook.cpp:2596-2603, 2624-2644, 2651-2676
+    Mod/SizeScoreMod/Scripts/main.lua:2075-2094
+    An enabled empty roster advances the round and generation while keeping
+    the old entries. This applies even when the round token changes, so an
+    old PlayerState can keep both its multiplier and fractional remainder.
+    Reproduced | After the round token changed with zero rows, the previous
+    hider still received 23 points from a 45-point event at its old 0.5x
+    multiplier and carry. The existing suite covers the same-round case only.
+    Fix | On round change discard old entries and carry before accepting the
+    next event. Represent a transient scan failure separately from an empty roster.
+
+12. Separate game processes still contend for the same IPC files
+    Mod/SizeScoreMod/Scripts/main.lua:16-22, 644-653, 780-857, 1019-1031
+    native/SizeScoreHook.cpp:840-843, 2266-2270, 2556-2558, 2775-2778
+    Lua writers share the final, temporary, backup, and previous file names.
+    The native stats temporary filename includes a PID but the final file is
+    shared. Instance checks happen after reading and cannot prevent one
+    process from replacing or restoring another process's file. Rejecting a
+    foreign config itself leaves the previous native state in place.
+    Source review | Multi-process degradation, stale scoring, and mixed
+    diagnostics remain possible. No simultaneous live game run was performed.
+    Fix | Give each process its own IPC directory and verify identity at
+    initialization and acknowledgment. Treat any identity loss as a disarm.
+
+13. Degraded mode can subtract rejected points or overwrite a valid total
+    Mod/SizeScoreMod/Scripts/main.lua:2586-2617
+    Mod/SizeScoreMod/Scripts/size_math.lua:434-441
+    Degraded mode treats the helper's zero result for an oversized value as a
+    real scaled result and subtracts the full input from LookState. If
+    LookState:Find fails, the code also computes a replacement from a
+    fabricated zero. It commits carry before the map write is confirmed.
+    Reproduced | A total of 1,000,100 fell to 99 after a 1,000,001-point input.
+    With a failing lookup, a total of 90 was overwritten with 22.
+    Fix | Validate arrays and point bounds, require a successful existing
+    total lookup, and commit carry only when the total update succeeds.
+
+MEDIUM
+------
+
+14. A literal bracket in the game path breaks install or upgrade
+    Install-SizeScoreMod.ps1:896-903
+    The two main swap calls use wildcard-aware Move-Item -Path.
+    Reproduced | A fresh install under [literal-brackets] returned 1 and
+    installed nothing because PowerShell interpreted the path as a wildcard.
+    Fix | Use literal path operations in both moves. Cover fresh install and
+    upgrade under a bracketed Steam library path.
+
+15. HUD shows requested scaling before the native roster acknowledges it
+    Mod/SizeScoreMod/Scripts/main.lua:2070-2155, 2222-2305, 2465-2518
+    The active state and displayed multiplier come from Lua policy and the
+    proposed roster. A failed sync leaves these values visible during backoff
+    while the native hook still uses its previously accepted data.
+    Reproduced | A rejected 0.70x update gave active=1, sync_fail_count=1 and
+    a HUD label of Score x0.70 even though the roster update failed.
+    Fix | Derive the active badge and displayed effective multiplier from the
+    last acknowledged native state. Indicate pending or rejected changes.
+
+16. A privacy or no-mods change can take eight refresh ticks to apply
+    Mod/SizeScoreMod/Scripts/main.lua:194-198, 1420-1472, 2439-2446, 2571-2584
+    The active cache is keyed by game state address, player count, phase and
+    mode. Session metadata or subsystem changes alone leave an old allow
+    decision in place until the cache expires. The delayed window is
+    documented and still conflicts with immediate disarm on a policy change.
+    Reproduced | The mock lobby changed from private to public with the same
+    player count and phase. A fresh query and public_lobby_blocked arrived
+    on tick eight, about two seconds at nominal cadence.
+    Fix | Invalidate on a session change or give an allow decision a short
+    renewable lifetime. Tie the native armed lifetime to that decision.
+
+17. The roster can reuse a previous pawn after possession changes
+    Mod/SizeScoreMod/Scripts/main.lua:1664-1683, 1701-1752
+    A globally enumerated survivor pawn can qualify through LastMyPlayerState
+    even when that PlayerState currently possesses a different pawn. The
+    current PawnPrivate pass overwrites the entry only when the new pawn is
+    a readable survivor with a resolved size. It never removes the stale row.
+    Source review | A surviving old pawn can continue contributing a roster
+    entry during role changes or possession transitions.
+    Fix | Rank current possession above historical references and exclude old
+    pawns on mismatch. Use a world-scoped enumeration for fallback.
+
+18. Lua emits IPC decimals the native parser rejects under a comma locale
+    Mod/SizeScoreMod/Scripts/main.lua:2084-2088
+    native/SizeScoreHook.cpp:1008-1020, 2463-2471
+    Lua uses locale-sensitive numeric formatting. C++ reads roster decimals
+    using an invariant C locale.
+    Reproduced | German_Germany.1252 produced the wire fields 0,5000|0,5000.
+    The invariant native parser rejects a decimal with a comma.
+    Fix | Emit locale-independent decimal fields and test both sides in one
+    comma-locale round trip.
+
+19. The package can include local overrides and diagnostics
+    thunderstore.toml:30-32
+    thunderstore/publish.ps1:220-253, 334-341
+    The entire mod tree is copied. The wrapper blocks files under runtime and
+    removes five known build-output extensions, but it does not whitelist
+    shipped files or check that config.lua is the distributable template.
+    The documented direct build bypasses the wrapper's runtime guard.
+    Reproduced | Offline tcli build reported writing both a synthetic runtime
+    diagnostic and an extra local Lua file into the mod archive.
+    Fix | Build from a staged manifest of release files with the template
+    config. Validate the final archive inventory before upload.
+    Reference | https://github.com/thunderstore-io/thunderstore-cli/wiki#building
+
+20. Publisher -Check can approve an unbuildable package and deletes files
+    thunderstore/publish.ps1:321-377
+    The checker validates a few fields and exits before invoking tcli. It
+    does not check the icon, package README, complete schema, tool availability
+    or whether a package builds. The early cleanup still deletes build files.
+    Reproduced | With the icon absent and a disposable .pdb present, the
+    mocked-account preflight returned 0, printed that metadata was valid and
+    deleted the .pdb.
+    Fix | Run the real package build and archive validation against staging.
+    Keep repository cleanup outside a check-only operation.
+
+21. DLL freshness checks miss the embedded build-script hash
+    Install-SizeScoreMod.ps1:161-229, 722-759
+    thunderstore/publish.ps1:81-92, 188-215
+    tests/run_tests.py:816-847
+    Installer and publisher read the source marker from the DLL. They compare
+    the build-script hash only between the on-disk script and manifest, even
+    though the DLL embeds its own build-script hash. The direct Python hash
+    gate also omits that field.
+    Reproduced | With build.bat edited and only its manifest field updated,
+    preflight reported the native artifacts fresh. The unchanged DLL did not
+    contain the new build-script hash.
+    Fix | Compare all three build-script values and verify the source and build
+    fingerprints reported by the binary in installer, publisher and suite.
+
+22. Installer reports a loader as verified based on the proxy filename
+    Install-SizeScoreMod.ps1:261-301, 646-656, 1047-1049
+    Install checks the UE4SS DLL's version resource and the presence of a
+    proxy filename. It does not check that the proxy is a loadable UE4SS
+    proxy or that the game executable exists.
+    Reproduced | The temporary fixtures had an actual UE4SS DLL, a text file
+    named dwmapi.dll and no game executable. Fresh install returned 0 and
+    printed that UE4SS and its loader proxy were verified.
+    Fix | Confirm the game identity and proxy format or narrow the result to
+    exactly what was checked.
+
+23. Native build can leave a mixed release pair after interruption
+    native/build.bat:61-76, 115-141
+    The compiler links to the distributable DLL path. The manifest is written
+    later and independently. Interruption, hash generation failure, or another
+    build reading the same output can leave DLL and manifest from different
+    builds. Direct packaging copies whatever occupies those paths.
+    Source review | Installer and publisher detect many mixed pairs on their
+    next run. The previously usable release pair has already been overwritten.
+    Fix | Build and hash both outputs in unique staging, validate, then commit
+    them together with rollback or publish a single immutable bundle.
+
+24. Native frame data is used after the guarded validation has ended
+    native/SizeScoreHook.cpp:1172-1180, 1286-1323, 1568-1620
+    Readability checks and SEH cover array discovery and validation. The
+    caller later re-reads headers and dereferences the data pointers outside
+    that handler. If an engine layout or buffer lifetime assumption fails in
+    that gap, the mod can produce an unhandled fault instead of disarming.
+    Source review | Conditional crash path. No live frame fault was induced.
+    Fix | Take a consistent, bounded frame snapshot and keep checked
+    dereferences and scoring writes inside the fault boundary.
+
+25. Small explicit multiplier changes are lost on reload
+    Mod/SizeScoreMod/Scripts/main.lua:483-495, 1715-1745, 2750-2769
+    Config reload leaves MultMemory intact. The same 5% hysteresis used for
+    geometry jitter can suppress intentional settings changes indefinitely.
+    Reproduced | Changing the 0.5x override to 0.52x left the synced roster at
+    0.5000 and performed no new multiplier sync.
+    Fix | Reset multiplier memory on a successful config change or apply
+    hysteresis only to observed geometry.
+
+26. Variation metadata can stay stale across worlds or partial initialization
+    Mod/SizeScoreMod/Scripts/main.lua:1475-1516, 1520-1554, 2381-2405
+    Variation loads add entries to a persistent map and stop routine retries
+    after indexing any row. World changes clear the metadata cache but leave
+    the size map intact. Missing rows can keep an earlier world's values, and
+    rows arriving after a partial load can remain unindexed.
+    Source review | Subsequent size resolution prefers the stale map over the
+    current class or geometry fallback.
+    Fix | Build a new map for each game state, swap it as a snapshot, and
+    recognize when either variation array changes or finishes loading.
+
+27. Lifecycle and fallback hooks give up permanently after 12 attempts
+    Mod/SizeScoreMod/Scripts/main.lua:2524-2551, 2562-2569, 2630-2673
+    A missing asset consumes the same retry budget as a registration error.
+    Loading the asset after exhaustion does not reset that budget on world
+    change or config reload. An opted-in fallback can stay absent even after
+    the target UFunction becomes available.
+    Source review | The background polling remains alive while the missing
+    event hook is never installed.
+    Fix | Renew the retry budget when the world or asset availability changes,
+    or retry missing assets with a bounded delay for the session.
+
+28. Overlapping configure calls can roll back accepted native state
+    native/SizeScoreHook.cpp:2274-2283, 2339-2364, 2589-2594
+    CmdConfigure checks generation under a shared lock, releases it during
+    validation, and commits under an exclusive lock without checking again.
+    Two overlapping calls can apply an older config after a newer commit.
+    CmdSyncMultipliers already repeats the analogous check at commit.
+    Source review | Requires overlapping configure calls. The stock stress
+    test exercises one config writer with callbacks, so it misses this race.
+    Fix | Check generation and command identity under the exclusive lock at
+    commit. Serialize commits or make retries idempotent.
+
+29. Verify-and-install can race with a second build or installer session
+    Install-SizeScoreMod.ps1:722-766, 819-846, 1075-1099
+    native/build.bat:109-141
+    The installer mutex is scoped to the Windows session and used only by the
+    installer. A direct build or another Windows session can change the
+    shared source or bin tree during verification and copying. The final DLL
+    and manifest checks detect many failures but do not protect the source
+    tree or previous release outputs.
+    Source review | Conditional on overlapping operations.
+    Fix | Use immutable source and output snapshots for install, build and
+    package, and coordinate installers that target the same directory.
+
+LOW
+---
+
+30. Status replacement has a missing-file window and backs off after a failed write
+    Mod/SizeScoreMod/Scripts/main.lua:813-857, 903-919
+    README.en.md:362-364
+    Moving the old file aside before publishing the replacement opens a gap,
+    despite the documented atomic update. LastWriteTick and LastReason are
+    advanced before the write outcome is known, so a failed status change can
+    be delayed until the periodic retry. A later write also removes the old
+    .bak before ensuring the new file can be installed.
+    Source review.
+    Fix | Use atomic replace semantics and advance publication bookkeeping
+    only after success. Preserve the last recoverable copy until commit.
+
+31. The crash trail performs repeated writes and misses a checkpoint
+    Mod/SizeScoreMod/Scripts/main.lua:921-944, 2329-2332, 2461-2474, 2511-2521
+    The normal sync changes the trail stage four times, causing four
+    open/write/rename cycles per tick, roughly 16 per second. native_push is
+    assigned after native IPC then replaced by hud before it is written.
+    Source review | Disk overhead lands on the game thread, and a failure in
+    the native part can leave survivors as the last recorded stage.
+    Fix | Record before the high-risk operations and coalesce routine writes.
+
+32. The real UE4SS export gate omits version and runtime ABI checks
+    tests/run_tests.py:773-810
+    native/SizeScoreHook.cpp:2040-2057
+    The configured real-DLL gate checks names in the PE export table but does
+    not inspect FileVersion, debug CRT imports or actual registration. A DLL
+    with the required names can pass this gate and still be refused in game.
+    The test passes a different, mock DLL through the version/registration cases.
+    Source review.
+    Fix | Check the version and CRT of the supplied DLL and describe the scope
+    of the PE check accurately.
+
+33. Version checks and release instructions disagree
+    thunderstore/PUBLISHING.md:81-93
+    thunderstore/publish.ps1:259-294
+    tests/run_tests.py:104-105, 344-367
+    The release instructions cover TOML, Lua and changelog, but version
+    constants also live in build.bat and the native test harness. The publish
+    check ignores the native version and treats a missing changelog as a
+    warning. The suite's build-version check passes if the marker is missing.
+    Source review | A future bump can build and publish artifacts with
+    different displayed versions or fail the suite after following the guide.
+    Fix | Define one version source or enforce every copy and document the
+    complete release workflow.
+
+34. Normalized duplicate size keys have no deterministic precedence
+    Mod/SizeScoreMod/Scripts/size_math.lua:310-363
+    Both 0.5 and 0.50 can normalize to the same key. The winner is whichever
+    entry appears first during pairs iteration. The warning records the
+    winner after the fact. Lua does not define the enumeration order.
+    Source review.
+    Fix | Reject conflicting aliases or choose an explicit canonical priority.
+
+35. A late or failed keybind registration may never retry automatically
+    Mod/SizeScoreMod/Scripts/main.lua:2336-2339, 2682-2740, 2837-2846
+    The registration retry is gated by console success. A missing Key table,
+    temporary error, or busy key can leave the toggle unbound once the
+    console handler has registered, until manual reload or game restart.
+    Source review.
+    Fix | Track hotkey availability and retry independently of the console.
+
+36. Refresh scheduling errors have poor recovery and error reporting
+    Mod/SizeScoreMod/Scripts/main.lua:2865-2909
+    Enqueue exceptions log false, because the return value that carries the
+    exception is dropped. Repeated enqueue failures never reach the same
+    fail-closed threshold as sync exceptions. ExecuteWithDelay itself has no
+    safeguard if scheduling the next tick throws.
+    Source review | A scheduler failure can leave an old native state active
+    without a useful diagnosis.
+    Fix | Capture the exception detail and supervise enqueue and reschedule
+    failures through the same disarm and recovery path.
+    Reference | https://docs.ue4ss.com/v4.0.0/lua-api/global-functions/executeingamethread.html
+
+37. One successful round can hide future hook-match loss
+    Mod/SizeScoreMod/Scripts/main.lua:2489-2509
+    native/SizeScoreHook.cpp:2682-2699
+    The warning looks for a lifetime target_matches counter of zero. Once
+    any target has matched, a later world or round with no matches never
+    starts the timer. The already-warned bit also survives state changes.
+    Source review.
+    Fix | Watch for a counter increase against a per-world or per-round
+    baseline and restart the timer when the target or match context changes.

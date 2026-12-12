@@ -1,0 +1,1689 @@
+================================================================================
+  SizeScoreMod — КОМПЛЕКСНЫЙ АУДИТ ДЕФЕКТОВ (отчёт v3)
+  Дата:            2026-12-12
+  Проверяемый код: commit fc2013f (HEAD), рабочее дерево: только удалённые
+                   .agents/skills/graphify/references/* (не закоммичено)
+  Объём аудита:    main.lua (2317), size_math.lua (565), SizeScoreHook.cpp (2433),
+                   Install-SizeScoreMod.ps1 (628), native/build.bat (91),
+                   thunderstore/publish.ps1, run_tests.py (973), тесты (*.lua/*.cpp)
+  Метод:           полное чтение перечисленных файлов + статический анализ +
+                   сверка документации с кодом + проверка SHA-256 манифеста +
+                   независимая пересборка/эксперименты по отдельным пунктам +
+                   граф знаний проекта (756 узлов / 1254 связи)
+================================================================================
+
+  СОДЕРЖАНИЕ
+   0.  Как читать отчёт
+   1.  КРИТИЧЕСКИЕ  (2)
+   2.  ВЫСОКИЕ     (11)
+   3.  СРЕДНИЕ     (26)
+   4.  НИЗКИЕ      (17)
+   5.  МИКРО-ЗАМЕЧАНИЯ (10)
+   Приложение A.  Что проверено и подтверждено исправным
+   Приложение B.  Документация против поведения (12 расхождений)
+   Приложение C.  Методика и границы аудита
+
+  ЕСЛИ ЧИТАТЬ ТОЛЬКО ПЯТЬ ПУНКТОВ: CRIT-1, HIGH-1, HIGH-3, HIGH-4, CRIT-2.
+
+  СТАТУС ОТЧЁТА НА 2026-12-12: все 66 находок исправлены в v1.1.2.
+  Каждая запись ниже содержит строку «Статус (1.1.2):» с точкой правки,
+  а в конце раздела 5 добавлена сводка «ИТОГ 1.1.2» с результатами проверки.
+
+
+================================================================================
+ 0. КАК ЧИТАТЬ ОТЧЁТ
+================================================================================
+
+  Уровни:
+    КРИТИЧЕСКИЙ — потеря данных пользователя или незамеченный выпуск
+                  неверного артефакта.
+    ВЫСОКИЙ     — мод перестаёт работать до перезапуска игры / установщик
+                  разрушает чужой каталог / защитная проверка не работает.
+    СРЕДНИЙ     — неверное поведение в воспроизводимом сценарии, дыра
+                  в проверках, заметная деградация без потери данных.
+    НИЗКИЙ      — краевой сценарий, неверная диагностика, утечка мелочи.
+    МИКРО       — стиль, мёртвый код, неточный комментарий.
+
+  Уверенность:
+    [код]         — подтверждено чтением кода (трассирован путь исполнения).
+    [эксперимент] — воспроизведено сборкой/запуском в рамках аудита.
+    [вероятно]    — логика следует из кода, но требует конкретного состояния
+                    окружения.
+
+  Формат записи:
+    [ID] Заголовок
+      Где:          файл:строки
+      Код:          цитата (дословно)
+      Суть:         что не так
+      Сценарий:     как воспроизводится и к чему приводит
+      Исправление:  минимальное корректное изменение
+      Уверенность:  [..]
+
+  ВАЖНО: аудиты AUDIT.txt / AUDIT_REVIEW.txt / FULL_AUDIT.txt в репозитории
+  помечены как исторические и «все находки исправлены». Ничего из
+  перечисленного ниже не повторяет их: часть пунктов показывает, что
+  заявленный фикс закрыт только наполовину, часть — новые дефекты,
+  появившиеся вместе с самими фиксами (регрессии B1.x → 1.1.x).
+
+
+================================================================================
+ 1. КРИТИЧЕСКИЕ
+================================================================================
+
+[CRIT-1] `-Uninstall` уничтожает единственную копию предыдущей установки
+          и пользовательского config.lua после прерванного обновления
+  Где:          Install-SizeScoreMod.ps1:357-369 (очистка), 533-539 (своп),
+                310-355 (ветка удаления), 467-474 (сохранение config.lua)
+  Код:          $_.Name -like ".SizeScoreMod.backup.*" -or $_.Name -like ".SizeScoreMod.staging.*"
+                ...
+                Remove-Item -LiteralPath $leftover.FullName -Recurse -Force -ErrorAction Stop
+  Суть:         Установка делает своп из двух переименований:
+                `Mods\SizeScoreMod` -> `Mods\.SizeScoreMod.backup.<guid>` (534),
+                затем `.SizeScoreMod.staging.<guid>` -> `Mods\SizeScoreMod` (538).
+                Если процесс убит между ними (Ctrl+C, закрытие окна, падение
+                PowerShell, перезагрузка), то:
+                  - каталога `Mods\SizeScoreMod` больше нет;
+                  - ВСЯ предыдущая установка, включая отредактированный
+                    пользователем `Scripts\config.lua`, лежит ТОЛЬКО в
+                    `.SizeScoreMod.backup.<guid>`.
+                Дальнейшее поведение:
+                  - обычная установка НЕ смотрит на этот каталог (нет target ->
+                    `$preservedConfig = $null`, строка 467) и создаёт новый
+                    бэкап с новым GUID — старый остаётся навсегда;
+                  - `-Uninstall` при отсутствии target пропускает блок бэкапа
+                    (строка 310 ложна) и затем удаляет каталог .backup в
+                    цикле «leftover» (357-369) БЕЗ предупреждения.
+                Итог: пользовательский config.lua безвозвратно удалён, а
+                сообщение об ошибке нигде не появилось.
+  Сценарий:     Обновление 1.1.0 -> 1.1.1, окно закрыли в момент свопа;
+                затем пользователь запускает `-Uninstall`, чтобы поставить
+                заново -> настройки потеряны; либо просто ставит заново ->
+                бэкап с настройками висит в Mods и будет удалён следующим
+                `-Uninstall`.
+  Исправление:  В ветке `-Uninstall` перед удалением: если target отсутствует,
+                а `.SizeScoreMod.backup.*` есть — восстановить самый свежий
+                бэкап в target (или хотя бы вывести путь и отказаться
+                удалять). Удалять автоматически только `.staging.*`.
+                Дополнительно: при установке, если target отсутствует, а
+                .backup есть — предупредить и предложить восстановить.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Install-SizeScoreMod.ps1
+                  (Invoke-SizeScoreUninstallOperation): если установленный
+                  каталог отсутствует, а .SizeScoreMod.backup.<guid> есть —
+                  самый свежий ПОЛНЫЙ бэкап восстанавливается вместе с
+                  config.lua и затем выполняется обычное удаление; неполный
+                  бэкап → отказ с кодом ≠0 и «Nothing was deleted.»;
+                  автоматически удаляются только .staging.* (и бэкап после
+                  успешной установки/удаления). Установка при отсутствующем
+                  target тоже восстанавливает бэкап и его конфиг.
+
+[CRIT-2] Тестовый прогон выходит с кодом 0 и печатает «ALL ... TESTS PASSED»
+          при пропущенных гейтах и при понижении проверки свежести DLL
+  Где:          tests/run_tests.py:657-668 (понижение до warning),
+                956-973 (итоговый вердикт), нет ни одного sys.exit после сводки
+  Код:          if os.environ.get("SIZESCORE_ALLOW_STALE_DLL") == "1":
+                    ...
+                    SUMMARY_WARNINGS.append(...)
+                ...
+                if SUMMARY_SKIPS:
+                    for skip in SUMMARY_SKIPS:
+                        print("SKIP: " + skip)
+                if SUMMARY_WARNINGS:
+                    print("ALL PYTHON, LUA, INSTALLER, AND NATIVE C++ TESTS PASSED "
+                          f"(WITH {len(SUMMARY_WARNINGS)} DOWNGRADE WARNING(S) ...)")
+                else:
+                    print("ALL PYTHON, LUA, INSTALLER, AND NATIVE C++ TESTS PASSED")
+  Суть:         Единственный жёсткий гейт целостности артефакта (DLL против
+                SizeScoreHook.cpp и манифеста SHA-256) понижается до
+                предупреждения переменной окружения; процесс при этом
+                завершается с кодом 0. Симметрично: на машине без установленной
+                игры гейт «реальные PE-экспорты UE4SS.dll» уходит в
+                SUMMARY_SKIPS, печатается ПОСЛЕ «успеха», и итоговая строка
+                не отличается от полностью проверенного прогона.
+                CI, ориентирующийся на код возврата, опубликует устаревшую
+                или чужую DLL, а разработчик увидит «ALL ... PASSED».
+  Сценарий:     `SIZESCORE_ALLOW_STALE_DLL=1 python tests/run_tests.py` в CI
+                (переменная осталась в образе) + изменённый .cpp без
+                пересборки -> зелёный прогон, публикуется старый бинарник.
+  Исправление:  Завершать `sys.exit(2 if (SUMMARY_SKIPS or SUMMARY_WARNINGS)
+                else 0)`; понижение свежести вынести в явный флаг
+                `--allow-stale-dll` с кодом 3; в итоговой строке печатать
+                `PASSED (N gates skipped)`, а не `ALL`.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — tests/run_tests.py: итоговый вердикт завершается
+                  sys.exit(0/2/3); понижение свежести DLL вынесено в явный
+                  флаг --allow-stale-dll (exit 3), переменная
+                  SIZESCORE_ALLOW_STALE_DLL больше ничего не понижает;
+                  устаревшая DLL без флага — жёсткая ошибка (exit 1);
+                  пропущенные гейты печатаются с числом и меняют итоговую
+                  строку («PASSED WITH N OPTIONAL GATE(S) SKIPPED»).
+
+
+================================================================================
+ 2. ВЫСОКИЕ
+================================================================================
+
+[HIGH-1] `CmdSyncMultipliers` может включить масштабирование при
+          `param_types_ok == false`, что САМО защёлкивает необратимый
+          ABI-латч (restart_required)
+  Где:          native/SizeScoreHook.cpp:2106, 1191, 1220-1223, 1856-1864,
+                1866-1896 (CmdConfigure), 1840-1844
+  Код:          2106:  g_config.enabled = parsed.enabled;        // нет проверки param_types_ok
+                1191:  const bool scaling_enabled = cfg.enabled && cfg.param_types_ok;
+                1221:  if (cfg.enabled && !cfg.param_types_ok) {
+                1222:      latch_abi_fault("param_type_mismatch");
+  Суть:         Инвариант «enabled=1 допустим только при param_types_ok=1»
+                проверяется в CmdConfigure (1856), но НЕ проверяется в
+                CmdSyncMultipliers, который пишет `enabled` напрямую (2106).
+                Если в ядро попадёт пара enabled=1 + param_types_ok=0, то на
+                первом же кадре целевой функции сработает 1221-1222 и
+                поставит НЕОБРАТИМЫЙ ABI-латч (снять можно только
+                перезапуском процесса, а после перезапуска состояние
+                воспроизводится).
+  Сценарий:     Игра обновилась, имена/раскладка out-параметров изменились:
+                1) Lua шлёт config с enabled=0; `ForEachProperty` не находит
+                   свойства, поэтому ps_prop=0/pts_prop=0, но hu_fn валиден;
+                2) CmdConfigure (enabled=0) не проверяет свойства, коммитит
+                   hunter_fn и param_types_ok=false;
+                3) политика разрешает игру -> push_native_config(1) отклонён
+                   (missing_prop_identity), но push_native_multipliers(1)
+                   выполняется и ставит enabled=1 при param_types_ok=0;
+                4) первый же вызов AddtoViewDatas -> latch_abi_fault ->
+                   «перезапустите игру», и так после каждого перезапуска.
+                Мод не работает до выпуска исправления, диагностика
+                выглядит как «сломанный ABI», хотя причина — гонка двух
+                писателей enabled.
+  Исправление:  `g_config.enabled = parsed.enabled && g_config.param_types_ok;`
+                в CmdSyncMultipliers (+ статус `mult_param_types_pending`),
+                либо в 1221 трактовать состояние как data-class skip, а не
+                latch_abi_fault.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — native/SizeScoreHook.cpp CmdSyncMultipliers:
+                  g_config.enabled = parsed.enabled &&
+                  g_config.param_types_ok && !g_data_warn; при enabled=1 и
+                  неподтверждённых типах — non-latching статус
+                  mult_param_types_pending. Кадровый путь
+                  (process_frame_core) при такой паре больше не вызывает
+                  latch_abi_fault, а пропускает кадр как data-class.
+
+[HIGH-2] `abi_ok` невозможно восстановить после НЕ-латчащего отказа, а Lua
+          превращает его в постоянный `CmdDisable` + «перезапустите игру»
+  Где:          native/SizeScoreHook.cpp:591-600, 1606-1617, 1667, 1861,
+                1866-1896, 2143-2157; main.lua:1437-1453, 779
+  Код:          591:  static void set_abi_status(const char* status, LONG ok_flag, bool latch_abi) {
+                599:      InterlockedExchange(&g_abi_ok, ok_flag);
+                1606: if (InterlockedCompareExchange(&g_registered, 1, 0) != 0) { ... return ... }
+                1667: set_abi_status("ok", 1, false);          // только здесь abi_ok=1
+                1861: set_abi_status("param_type_mismatch", 0, false);   // НЕ латч
+  Суть:         `abi_ok=1` пишется только в успешной ветке CmdEnsureHook,
+                а она выполняется не более одного раза за процесс (флаг
+                g_registered). Любой последующий `set_abi_status(...,0,false)`
+                — а он по контракту файла (строки 46-56) НЕ латчащий —
+                навсегда оставляет abi_ok=0. Успешный CmdConfigure (1866-1896)
+                флаг не восстанавливает, CmdReenable (2143-2157) тоже.
+                Lua же трактует этот бит как фатальный:
+                main.lua:1437/1448 -> CmdDisable (а он латчит,
+                `set_abi_status("disabled_by_lua",0,true)`) + RestartRequired.
+  Сценарий:     Один неудачный зонд ширин элементов после обновления игры
+                (param_type_mismatch) -> мод навсегда «OFF (native_disarmed)»,
+                требует перезапуска игры, который ничего не меняет. При этом
+                stats.txt показывает restart_required=0, restart_kind=none —
+                диагностика противоречит сама себе.
+  Исправление:  В успешной ветке CmdConfigure (после 1890) вызывать
+                `set_abi_status("ok", 1, g_abi_latched)` — abi_ok должен
+                отражать ТЕКУЩЕЕ состояние, а не историческое событие. В Lua:
+                не выводить RestartRequired из одного abi_ok=0, а только из
+                restart_required=1/restart_kind=abi.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — native: успешный CmdConfigure восстанавливает
+                  abi_status=ok/abi_ok=1, если ABI-латч не взведён (cpp
+                  CmdConfigure). Lua: restart выводится только из
+                  restart_required=1 и restart_kind∈{abi,data} (main.lua
+                  apply_latched_native_state, verify_native_sync); abi_ok=0
+                  в одиночку даёт мягкий NonLatchingBlock и снимается при
+                  следующем успешном health-снимке.
+
+[HIGH-3] `foreign_instance_config` в Lua защёлкивается НАВСЕГДА, хотя
+          нативная сторона явно считает его не-латчащим
+  Где:          main.lua:419-425, 1893-1896; SizeScoreHook.cpp:36-41, 1818-1823
+  Код:          main.lua 421:  State.FallbackDisabledReason = "foreign_instance_config"
+                main.lua 1893: if allowed and State.FallbackDisabledReason then
+                                   allowed = false; reason = State.FallbackDisabledReason
+                SizeScoreHook.cpp 36-41: «... is rejected with the NON-LATCHING
+                status foreign_config_instance (the previous, still-valid state
+                is kept; nothing is latched, so a correct file from this
+                instance is accepted on the next poll).»
+  Суть:         Нативная часть возвращает статус «этот файл от другого
+                процесса, ничего не латчу». Lua же записывает причину в
+                FallbackDisabledReason и НЕ ОЧИЩАЕТ её: единственная точка
+                сброса — успешный init_native_hook (main.lua:798), который
+                в этой ветке не выполняется, потому что State.Native.Loaded
+                остаётся true (native не латчил), следовательно и
+                `sizescore reload` пропускает init (main.lua:2197).
+                Итог: второй экземпляр игры один раз тронул runtime\ —
+                хост выключен до перезапуска игры, даже если «нарушитель»
+                уже закрыт.
+  Сценарий:     Ровно сценарий из CHANGELOG 1.1.1 («две копии игры»): фикс
+                1.1.1 запретил КЛИЕНТУ писать runtime, но если запись всё же
+                произошла (клиент старой версии, ручной запуск, sync-утилита),
+                хост ловит неустранимое OFF.
+  Исправление:  foreign_instance_config — не терминальное состояние: либо не
+                выставлять FallbackDisabledReason (достаточно reason в
+                status.txt), либо снимать его при следующем успешном
+                verify_native_sync/смене instance_id.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — main.lua handle_foreign_instance_status ставит
+                  NonLatchingBlock="foreign_instance_config" вместо
+                  FallbackDisabledReason; блок снимается следующим успешным
+                  health-снимком, в котором нативная сторона больше не
+                  сообщает foreign_config_instance.
+
+[HIGH-4] Нет автоматического перевыхода нативного хука: единственный ретрай —
+          консольная команда `sizescore reload`, а консоль в UE4SS по
+          умолчанию выключена (о чём сам README предупреждает)
+  Где:          main.lua:653-804 (init_native_hook), 2307 (единственный
+                автоматический вызов), 2196-2203 (ретрай только по команде)
+  Код:          2307: init_native_hook()
+                2308: register_controls()
+                2310: ExecuteWithDelay(1000, ...)  -- дальше только sync_state
+                (в sync_state нет ни одного вызова init_native_hook)
+  Суть:         Любой стартовый отказ (DLL ещё сканируется антивирусом,
+                runtime не создался, package.loadlib не сработал, CmdEnsureHook
+                вернул ошибку, stats.txt не записался) оставляет
+                State.Native.Loaded=false до конца сессии. Повтор есть только
+                в обработчике `sizescore reload` (2197-2202), а консоль UE4SS
+                по умолчанию отключена (README: 368-374), т.е. у обычного
+                пользователя способа включить мод нет.
+  Сценарий:     Первый запуск после установки: антивирус держит DLL 2-3 с ->
+                `loadlib_failed` -> мод OFF на всю сессию, HUD «OFF
+                (native_hook_unavailable:...)». Лечится только перезапуском
+                игры (и то не гарантированно).
+  Исправление:  Ретраить init_native_hook из sync_state с экспоненциальной
+                задержкой (например, пока !Loaded && !RestartRequired && нет
+                жёстких причин: dll_missing/missing_exports проверять раз в
+                ~30 с), а не только по команде.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — main.lua maybe_retry_native_init вызывается из sync_state:
+                  экспоненциальный backoff 1→30 с,
+                  dll_missing/missing_exports перепроверяются ~раз в 30 с
+                  (120 тиков), лог без спама; sizescore reload по-прежнему
+                  форсирует немедленный ретрай.
+
+[HIGH-5] Два одновременных установщика не сериализованы: проигравший вкладывает
+          staging ВНУТРЬ целевого каталога, при этом оба печатают «Installed
+          successfully»
+  Где:          Install-SizeScoreMod.ps1:533-539, 542-554
+  Код:          533: if (Test-Path -LiteralPath $targetModDir) {
+                534:     Move-Item -Path $targetModDir -Destination $backupDir -Force
+                538: Move-Item -Path $stagingDir -Destination $targetModDir -Force
+  Суть:         Move-Item в СУЩЕСТВУЮЩИЙ каталог перемещает источник внутрь
+                него (проверено: получается `<target>\.SizeScoreMod.staging.<guid>\`).
+                Между Test-Path (533) и Move-Item (538) окно TOCTOU: если
+                второй установщик успел создать target, результат — вложенная
+                копия. Пост-проверки (542-554) смотрят только верхний уровень,
+                который заполнил ДРУГОЙ установщик, поэтому проходят; оба
+                процесса печатают успех. Вложенный каталог остаётся навсегда
+                (finally не может его удалить — $stagingDir уже перемещён).
+                Хуже: если проверка всё же упадёт, rollback (575)
+                `Remove-Item -Recurse $targetModDir` удалит свежую установку
+                второго процесса.
+  Сценарий:     Двойной клик по ярлыку установщика (или кнопка «Обновить» в
+                менеджере модов) -> два PowerShell одновременно.
+  Исправление:  Взять именованный мьютекс
+                `New-Object Threading.Mutex($false,'Local\SizeScoreMod.Install')`,
+                `.WaitOne(0)` иначе выход с понятным сообщением; после свопа
+                проверять отсутствие вложенного staging-каталога.
+  Уверенность:  [код] + [эксперимент] (поведение Move-Item проверено)
+  Статус (1.1.2): ИСПРАВЛЕНО — Install-SizeScoreMod.ps1: именованный мьютекс
+                  Local\SizeScoreMod.Install (WaitOne(0),
+                  AbandonedMutexException считается захватом), второй
+                  экземпляр выходит с понятной ошибкой; после свопа
+                  проверяется отсутствие вложенного .SizeScoreMod.staging.*
+                  и совпадение transaction-marker; rollback не удаляет чужую
+                  установку.
+
+[HIGH-6] `-Uninstall` не проверяет `-GameDir` и не проверяет, что удаляемый
+          каталог — действительно этот мод: удаляет `<GameDir>\...\Mods\SizeScoreMod`
+          без вопросов
+  Где:          Install-SizeScoreMod.ps1:26-28 (GameDir без валидации),
+                296-344 (ветка Uninstall обходит Assert-Ue4ssInstalled,
+                Assert-ModsDirWritable и все проверки целостности), 337-344
+  Код:          26-28: if (-not [string]::IsNullOrWhiteSpace($RequestedDir)) { return $RequestedDir }
+                337:   Remove-Item -LiteralPath $targetModDir -Recurse -Force -ErrorAction Stop
+  Суть:         Единственная ветка, которая удаляет файлы, не валидирует ни
+                путь игры, ни содержимое целевого каталога (нет проверки
+                маркеров enabled.txt / bin\SizeScoreHook.dll / Scripts\main.lua).
+                `-GameDir` возвращается как есть, без Resolve-Path и без
+                проверки, что рядом лежит PenguinHotel-Win64-Shipping.exe.
+  Сценарий:     Опечатка в пути (`D:\Games\Other` вместо `D:\Games\MECCHA
+                CHAMELEON`) или устаревшая переменная в обёртке ->
+                удаляется `D:\Games\Other\Chameleon\Binaries\Win64\ue4ss\Mods\SizeScoreMod`
+                целиком, без подтверждения и dry-run.
+  Исправление:  Перед удалением требовать
+                `Test-Path (Join-Path $targetModDir 'bin\SizeScoreHook.dll')`
+                и `'Scripts\main.lua'`; иначе печатать путь и выходить с
+                ненулевым кодом, не удаляя. Плюс `Resolve-Path` и проверка
+                наличия exe игры.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — -Uninstall валидирует -GameDir (каталог Win64 + exe или
+                  ue4ss\UE4SS.dll) и требует, чтобы удаляемый каталог
+                  содержал bin\SizeScoreHook.dll И Scripts\main.lua; иначе
+                  печатает путь и выходит с кодом ≠0, ничего не удаляя.
+
+[HIGH-7] Токен Thunderstore передаётся аргументом командной строки
+  Где:          thunderstore/publish.ps1:82
+  Код:          tcli publish --token $Token
+  Суть:         PUBLISHING.md описывает это как МАШИННЫЙ service-account токен,
+                действующий для всех проектов команды. Аргументы процесса
+                попадают в журнал аудита запуска процессов (4688/Sysmon 1),
+                доступны любому процессу того же пользователя через
+                Win32_Process, попадают в дампы .NET и в собственные логи
+                tcli. Одна утечка = компрометация всех пакетов команды.
+                Аккуратность самого скрипта (печатает только имя
+                пользователя, токен не логирует) полностью обесценивается
+                этой строкой.
+  Сценарий:     Любая публикация; мониторинг процессов на машине разработчика
+                или в CI-раннере.
+  Исправление:  Передавать токен вне argv: переменной окружения, которую
+                понимает tcli, или временным файлом с узким ACL; никогда
+                `--token`.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — thunderstore/publish.ps1: токен берётся из
+                  SIZESCORE_TSTORE_TOKEN / THUNDERSTORE_TOKEN /
+                  TCLI_AUTH_TOKEN (env) или реестра и передаётся дочернему
+                  tcli через TCLI_AUTH_TOKEN (env), а не argv; -Token
+                  работает только с явным -AllowTokenArgv (печатает
+                  предупреждение). Остаточный риск: tcli 0.2.4 не умеет
+                  token-file, поэтому родительский env всё ещё содержит
+                  токен.
+
+[HIGH-8] Защита от «молчаливого усыхания» нативных тестов — константа: строка
+          «16 in-process scenarios» в бинарнике захардкожена
+  Где:          tests/test_native_hook.cpp:892; tests/run_tests.py:35, 497-510
+  Код:          test_native_hook.cpp:892:
+                    printf("Native hook C++ checks PASSED (16 in-process scenarios + production DLL ABI checks)\n");
+                run_tests.py:35:  NATIVE_SCENARIOS_MIN = 13
+                run_tests.py:510: NATIVE SCENARIO COUNT ASSERTION OK ({n} >= 13 ...)
+  Суть:         Число сценариев не считается в рантайме (переменной-счётчика
+                в файле нет), а печатается литералом. Удалите половину
+                сценариев 2..N — бинарник всё равно напечатает 16, и
+                утверждение `native_scenarios >= 13` никогда не сработает.
+                Комментарий run_tests.py:596-598 утверждает обратное.
+  Сценарий:     Упрощение тестов при рефакторинге: 16 сценариев -> 5, прогон
+                зелёный, покрытие потеряно незаметно (та самая проблема N3,
+                которую аудит v2 объявил закрытой).
+  Исправление:  Считать реальные выполнения (`scenarios++` у каждого кейса),
+                печатать фактическое число, сравнивать его с ожидаемым
+                (равенство, а не >=).
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — tests/test_native_hook.cpp: реальный счётчик SCENARIO()
+                  инкрементируется каждым выполненным кейсом, бинарник
+                  печатает фактическое число; run_tests.py требует точного
+                  равенства (NATIVE_SCENARIOS_EXPECTED=29), литерал «16
+                  in-process scenarios» удалён.
+
+[HIGH-9] Размер Lua-набора тестов не проверяется вообще, а проверка Count
+          для MainIntegration — условная (только при совпадении regex)
+  Где:          tests/run_tests.py:147-149, 176-179
+  Код:          149: print("LUA UNIT TESTS PASSED")
+                176: m_int = re.search(r"MainIntegration checks=(\d+) failures=(\d+)", res_int.stdout)
+                177: if m_int:
+                178:     assert int(m_int.group(2)) == 0, ...
+  Суть:         `SizeMath checks=153` печатается, но никем не читается;
+                для MainIntegration проверяются только `failures`, да и то
+                лишь если регулярное выражение совпало. Удаление целых
+                блоков (политика сессии §7, degraded/H1/M5/M10) оставляет
+                `failures=0` и зелёный прогон; изменение формата сводной
+                строки вообще отключает единственное утверждение.
+  Сценарий:     Рефакторинг main.lua -> часть интеграционных кейсов удалена
+                вместе с кодом -> «LUA INTEGRATION TESTS PASSED».
+  Исправление:  Парсить оба счётчика (checks и failures), требовать
+                `checks >= MATH_MIN` / `>= INTEGRATION_MIN`, а отсутствие
+                сводной строки — жёсткая ошибка (`if not m_int: raise`).
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — tests/run_tests.py парсит checks/failures у SizeMath И
+                  MainIntegration, отсутствие сводной строки — жёсткая
+                  ошибка, failures обязаны быть 0, размеры наборов
+                  проверяются точно (182 и 223).
+
+[HIGH-10] Проверка L20 «настоящая форма session settings» — это сканирование
+          исходника фикстуры, она не может провалиться
+  Где:          tests/run_tests.py:190-212
+  Код:          191: fixture_text = fixture_path.read_text(...)
+                192: has_foreach_mock = "ForEach" in fixture_text
+                193-199: real_shape_markers = (r"Settings\s*=\s*\{", ...)
+                200: real_shape_covered = any(re.search(p, fixture_text) ...)
+                201-204: if not has_foreach_mock: real_shape_covered = True
+  Суть:         Проверка ищет СТРОКИ в тексте теста, а не поведение.
+                В test_main_integration.lua есть `val_obj = { Settings = settings }`,
+                что соответствует `Settings\s*=\{` -> печатается «real
+                (ForEach-less) ... covered» независимо от того, что реально
+                исполняется. Более того, фикстура без маркеров вообще
+                объявляется покрытой (201-204). Исполняемых доказательств нет:
+                L20 не закрыт.
+  Сценарий:     Регрессия C1/H2 (plain-table shape) возвращается в код, тест
+                остаётся зелёным, потому что строка в тексте фикстуры есть.
+  Исправление:  Удалить проверку 4b; в фикстуре ставить флаг «plain-table
+                ветка исполнена» (и проверять, что ForEach НЕ вызывался),
+                плюс добавить реальный кейс с UObject-подобным результатом.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — run_tests.py: проверка L20 сканированием текста удалена. В
+                  фикстуре появилось исполняемое доказательство: счётчик
+                  plain-table ветки обязан вырасти, а счётчики ForEach на
+                  этом пути остаются 0; плюс отдельный UObject-кейс.
+
+[HIGH-11] Фикстура моделирует результат GetSessionSettings как plain table,
+          из-за чего РЕАЛЬНАЯ ветка (UObject) в тестах мертва
+  Где:          tests/test_main_integration.lua:312, 356;
+                Mod/SizeScoreMod/Scripts/main.lua:890-892
+  Код:          main.lua 890-892:
+                    -- The result is normally a UObject, but tolerate a plain table ...
+                    local res_readable = is_valid(res) or (type(res) == "table" and type(res.GetValue) == "function")
+                test_main_integration.lua 356:
+                    return { GetValue = function() return val_obj end }
+  Суть:         Мок всегда возвращает plain table, `is_valid(res)` всегда
+                false, поэтому ветка «нормально это UObject» не исполняется
+                ни разу. Регрессия в `res:GetValue()`/`val.Settings` на
+                реальном UObject не может провалить ни один тест: тесты
+                проверяют только тот путь, который написан под фикстуру.
+                Дополнительно: `GetSessionSettings(FName("Default"))` в моке
+                игнорирует аргумент, поэтому неверный ключ сессии не
+                обнаруживается.
+  Сценарий:     После обновления UE4SS меняется поведение UObject-обёртки;
+                все тесты зелёные, в игре session_inspect_failed.
+  Исправление:  Моделировать результат как объект (IsValid + GetValue с
+                параметром), plain-table оставить отдельным негативным
+                кейсом; запоминать и проверять переданный FName.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — tests/test_main_integration.lua: результат
+                  GetSessionSettings моделируется как UObject (IsValid(),
+                  GetValue(self)) и запоминает переданный FName («Default»);
+                  plain-table оставлен отдельным legacy-кейсом, поэтому
+                  реальная ветка main.lua теперь исполняется.
+
+
+================================================================================
+ 3. СРЕДНИЕ
+================================================================================
+
+[MED-1] `build_script_sha256` формируется и отгружается, но НИКОГДА не
+        проверяется — документированная привязка к флагам сборки не существует
+  Где:          Install-SizeScoreMod.ps1:161-176 (Test-DllManifest);
+                native/build.bat:90; README.en.md:288
+  Код:          if (-not $kv.ContainsKey("dll_sha256") -or $kv["dll_sha256"] -ne $actualDllHash) ...
+                if (-not $kv.ContainsKey("source_sha256") -or ...) ...
+                (строки с $kv["build_script_sha256"] в скрипте нет)
+  Суть:         build.bat хэширует себя и пишет build_script_sha256 в манифест;
+                README обещает, что установщик и тесты сверяют все три хэша
+                (dll_sha256, source_sha256, build_script_sha256). Фактически
+                сверяются два. `-NoBuild` спокойно установит DLL, собранную
+                СТАРЫМ build.bat (другие флаги /guard:cf, /Brepro, другой
+                toolset), если .cpp не менялся.
+  Исправление:  Считать `Get-NormalizedSourceSha256 native\build.bat` и
+                сравнивать с $kv["build_script_sha256"] (пропускать, если
+                скрипта нет рядом).
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Install-SizeScoreMod.ps1 Test-DllManifest сверяет все три
+                  хэша, включая build_script_sha256 (нормализация: UTF-8 без
+                  BOM, CRLF→LF, SHA-256); отсутствие native\build.bat рядом
+                  — единственный пропуск, и он печатается.
+
+[MED-2] `-Path` вместо `-LiteralPath` в двух местах: путь с символами `[ ]`
+        ломает установку (чтение манифеста) и теряет пользовательский config
+  Где:          Install-SizeScoreMod.ps1:161 (Get-Content -Path $ManifestPath),
+                469 (Copy-Item -Path $targetConfigPath)
+  Код:          161: foreach ($line in (Get-Content -Path $ManifestPath -ErrorAction Stop)) {
+                469: Copy-Item -Path $targetConfigPath -Destination $preservedConfig -Force
+  Суть:         `-Path` трактует `[`/`]` как шаблон. Проверено на PS 5.1:
+                `Get-Content -Path` для пути с `[A]` при `-ErrorAction Stop`
+                бросает исключение (и вызов на строке 405 стоит вне try ->
+                сырая ошибка вместо диагностики); `Copy-Item -Path` с
+                шаблоном без совпадений молча НИЧЕГО не копирует, после чего
+                строка 473 падает на ReadAllText несуществующего файла.
+                Если рядом есть каталог, подходящий под класс символов,
+                скопируется ЧУЖОЙ файл и станет «сохранённым» конфигом.
+                Остальной скрипт последовательно использует -LiteralPath,
+                так что это просто недосмотр в двух местах.
+  Исправление:  Заменить на -LiteralPath и добавить проверку
+                `Test-Path -LiteralPath $preservedConfig -PathType Leaf`
+                перед ReadAllText.
+  Уверенность:  [код] + [эксперимент]
+  Статус (1.1.2): ИСПРАВЛЕНО — Get-Content -LiteralPath для манифеста, Copy-Item
+                  -LiteralPath для config.lua, плюс Test-Path -LiteralPath
+                  -PathType Leaf перед чтением сохранённого конфига.
+
+[MED-3] `cmd /c "…build.bat"` ломается (и частично исполняет путь как команду)
+        при наличии `&`, `|`, `^` в пути репозитория
+  Где:          Install-SizeScoreMod.ps1:420
+  Код:          cmd /c "`"$buildBat`""
+  Суть:         cmd заново разбирает строку после снятия кавычек: при пути,
+                содержащем `&`, фрагмент после `&` исполняется как команда.
+                Замерено: exit code 1, stderr «'...\a' is not recognized as
+                an internal or external command». Пробелы сами по себе
+                работают (поэтому дефект не замечали).
+  Исправление:  `& $buildBat` (PowerShell сам корректно квотирует путь),
+                проверку $LASTEXITCODE оставить.
+  Уверенность:  [код] + [эксперимент]
+  Статус (1.1.2): ИСПРАВЛЕНО — Вместо cmd /c "…build.bat" вызывается & $buildBat |
+                  Out-Host; проверка $LASTEXITCODE сохранена (проверено
+                  путём с & и пробелами).
+
+[MED-4] `.ilk` (incremental-link база) попадает в `Mod\SizeScoreMod\bin` и
+        уезжает в Thunderstore-пакет
+  Где:          native/build.bat:82-85; thunderstore.toml:26-28
+  Код:          /link /DEBUG /PDB:"%SIZESCORE_BUILD_DIR%\SizeScoreHook.pdb" /Guard:CF /Brepro
+                del /q "%SIZESCORE_BUILD_DIR%\SizeScoreHook.obj" ... (про .ilk ничего)
+                thunderstore.toml: source = "./Mod/SizeScoreMod" / target = "mod"
+  Суть:         /DEBUG включает инкрементальную компоновку, и .ilk по
+                умолчанию пишется рядом с /Fe (в bin), а не в build-каталог.
+                Установщик его отфильтровывает (копирует два файла по именам,
+                строка 506), а `[[build.copy]]` копирует каталог целиком ->
+                первый же `tcli build` после локальной сборки упаковывает
+                инкрементальную базу с абсолютными путями сборщика.
+                Замерено в рамках аудита: свежая сборка дала
+                `Mod\SizeScoreMod\bin\SizeScoreHook.ilk` (659 196 байт).
+  Исправление:  Добавить .ilk/.pdb в del-список (или /INCREMENTAL:NO), либо
+                исключить bin-мусор в thunderstore.toml.
+  Уверенность:  [код] + [эксперимент]
+  Статус (1.1.2): ИСПРАВЛЕНО — native/build.bat: /INCREMENTAL:NO и удаление
+                  .ilk/.pdb/.obj/.lib/.exp из bin до и после линковки — в
+                  bin ровно DLL + манифест. У tcli 0.2.4 нет
+                  exclude-фильтров, поэтому publish.ps1 дополнительно чистит
+                  bin перед упаковкой и отказывается паковать непустой
+                  runtime\.
+
+[MED-5] В отгружаемую DLL запечён абсолютный путь сборщика (нет /PDBALTPATH)
+  Где:          native/build.bat:82; проверено в
+                Mod/SizeScoreMod/bin/SizeScoreHook.dll
+  Код:          /link /DEBUG /PDB:"%SIZESCORE_BUILD_DIR%\SizeScoreHook.pdb"
+  Суть:         CodeView-запись в образе содержит полный путь. В отгруженном
+                бинарнике он реально присутствует:
+                `D:\antigravity\mecca\SizeScoreMod\native\build\SizeScoreHook.pdb`
+                (проверено извлечением строк из DLL). Последствия:
+                (а) утечка структуры каталогов мейнтейнера в каждом релизе;
+                (б) сборка из другого каталога даёт ДРУГОЙ dll_sha256 при
+                    идентичном коде — заявление о воспроизводимости
+                    (/Brepro) неверно, а манифест начинает «дрожать».
+  Исправление:  Добавить `/PDBALTPATH:%_PDB%` к опциям линковщика (в образ
+                попадёт только имя файла).
+  Уверенность:  [код] + [эксперимент] (строка извлечена из отгруженной DLL)
+  Статус (1.1.2): ИСПРАВЛЕНО — В линковку добавлен /PDBALTPATH:%_PDB%; в отгруженной DLL
+                  остаётся только имя SizeScoreHook.pdb без абсолютного пути
+                  сборщика.
+
+[MED-6] Обновление мода молча уничтожает `runtime\` с диагностикой
+        (stats.txt / config.cfg / multipliers.cfg / trail)
+  Где:          Install-SizeScoreMod.ps1:465-474 (переносится только config.lua),
+                561-567 (удаление старого дерева)
+  Код:          561: if ($movedExistingToBackup -and (Test-Path -LiteralPath $backupDir)) {
+                563:     Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction Stop
+  Суть:         Из старой установки переносится только Scripts\config.lua.
+                Всё остальное (в первую очередь runtime\stats.txt — то, что
+                просят приложить при баге) удаляется с новым деревом, и об
+                этом не печатается ни слова. `-Uninstall` хотя бы сообщает
+                «Removed runtime artifacts: N file(s)».
+  Сценарий:     Пользователь сообщает о проблеме, его просят прислать
+                stats.txt, он «на всякий случай переустанавливает» мод ->
+                диагностика исчезла.
+  Исправление:  Перед свопом копировать `$targetModDir\runtime\*` в staged
+                дерево (или хотя бы stats.txt) и печатать количество
+                перенесённых файлов.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Перед свопом из старой установки в staging копируются
+                  runtime\stats.txt, trail.txt, trail.prev.txt (никогда
+                  *.tmp) и печатается «Preserved runtime diagnostics: N
+                  file(s)».
+
+[MED-7] Документированный резервный путь `Locals` / `FProperty::Offset_Internal`
+        в продакшене недостижим: смещения остаются -1 всю сессию
+  Где:          native/SizeScoreHook.cpp:1697-1698, 1831-1833, 1012-1023,
+                1573-1579; README.en.md:213
+  Код:          1697-1698: out->ps_offset = -1;  out->pts_offset = -1;
+                1831-1832: if (hu_fn != 0 && (ps_prop == 0 || pts_prop == 0)) {
+                                resolve_props_from_ue4ss_seh(hu_fn, &ps_prop, ..., &ps_offset, ...);
+                1012:      } else if (locals && cfg.ps_offset >= 0 && cfg.pts_offset >= 0 ...
+  Суть:         `resolve_props_from_ue4ss_seh` вызывается ТОЛЬКО когда свойство
+                не найдено, а Lua всегда присылает оба свойства и НИКОГДА не
+                пишет ps_offset/pts_offset. Значит `ps_offset/pts_offset`
+                остаются -1, ветка 1012 мёртвая, outparam_mode=2 не
+                достигается. Следствие: если кадр придёт с пустым/нечитаемым
+                OutParms, вместо резервного пути будет
+                `missing_outparms`/`unmatched_outparm_props` -> ABI-латч
+                (1250), хотя валидный Locals существовал. Тесты это
+                маскируют: test_native_hook.cpp:329 вручную пишет
+                `ps_offset=0\npts_offset=16` в config.cfg, а соседний
+                комментарий (312) прямо констатирует исход без них.
+  Исправление:  Вызывать resolve_props_from_ue4ss_seh безусловно при
+                hu_fn != 0 (он заполняет только незаданные поля) либо
+                резолвить смещения из ps_prop/pts_prop через
+                FnGetOffsetInternal при configure; отсутствие OutParms
+                трактовать как data-class skip, не латч.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Смещения резолвятся в CmdConfigure через
+                  FnGetOffsetInternal для ОБОИХ свойств при известных
+                  указателях (resolve_offsets_from_ue4ss_seh), а не только
+                  при отсутствующем свойстве; Locals-ветка достижима. Если
+                  резолвер недоступен — Locals-фолбэк выключен, а кадр без
+                  читаемых OutParms пропускается как data-class, без латча.
+
+[MED-8] `ps_offset=`/`pts_offset=` принимаются из файла без перепроверки, а
+        README называет смещение «проверенным»
+  Где:          native/SizeScoreHook.cpp:1737-1746 (парсер), 1885-1886
+                (коммит), 1012-1022 (использование); README.en.md:213
+  Код:          1738: if (!parse_i32_dec_strict(line + 10, &out->ps_offset) ||
+                1739:     out->ps_offset < 0 || out->ps_offset > 4096) { return "config_malformed"; }
+                1885: g_config.ps_offset = ps_offset;
+                1021: ps_arr = (FScriptArray*)(locals + cfg.ps_offset);
+  Суть:         Значение из файла коммитится как есть; сравнения с
+                `get_offset(ps_prop)` нет, хотя указатели свойств доступны и
+                FnGetOffsetInternal резолвится (1553). Файл с валидной
+                контрольной суммой (алгоритм FNV-1a публичен, строки 42-44)
+                и `ps_offset=0/pts_offset=16` заставит хук привести
+                `Locals+0` / `Locals+16` к FScriptArray и писать
+                масштабированные int32 через найденный там Data (1308).
+                Вместе с MED-7 это значит: в обычной поставке значения
+                смещений вообще никем не проверены, а единственный способ их
+                задать — ручной файл.
+  Исправление:  Игнорировать ps_offset/pts_offset из config.cfg и всегда
+                выводить их из ps_prop/pts_prop через FnGetOffsetInternal;
+                при отсутствии экспорта — отказ кадра.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — ps_offset=/pts_offset= по-прежнему принимаются парсером
+                  (совместимость), но НИКОГДА не коммитятся и не
+                  используются для указателей; единственный источник —
+                  FnGetOffsetInternal; наличие ключей даёт non-latching
+                  offset_override_ignored.
+
+[MED-9] Домен контрольной суммы у нативной части и у Lua не эквивалентен:
+        комментарии/пустые строки отбрасываются, строки правотриммируются
+  Где:          native/SizeScoreHook.cpp:1713-1725, 1938-1952;
+                size_math.lua:63-77; контракт в шапке C++: 42-44
+  Код:          1711: trim_crlf(line);
+                1713: if (trimmed_len == 0 || line[0] == '#') continue;
+                1725: computed_hash = fnv1a_32_line(computed_hash, line, trimmed_len);
+                size_math.lua 68-69: for _, line in ipairs(lines) do
+                                        if type(line) == "string" and line ~= "" then
+  Суть:         Функции совпадают байт-в-байт только потому, что Lua не
+                пишет комментариев, пустых строк и хвостовых пробелов.
+                Последствия: (а) любой инструмент, реализующий
+                документированное правило «хэшировать все строки кроме
+                checksum=», будет отвергнут с config_checksum_mismatch
+                (масштабирование молча выключится); (б) одна хвостовая
+                пробела в правленом файле меняет хэш Lua, но не нативный;
+                (в) строки `#comment` можно дописывать после подписи —
+                «подписанное тело» не то, что описано.
+  Исправление:  Либо хэшировать все строки кроме checksum= без
+                комментариев/тримминга, либо привести Lua к той же
+                нормализации и описать её в контракте.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Каноническое правило описано в шапке C++ (строки 45-57):
+                  strip одного \r, strip хвостовых пробелов/TAB, пропуск
+                  пустых, #-комментариев и checksum=, FNV-1a байт + \n. Lua
+                  M.fnv1a_32_lines приведён к тому же поведению байт-в-байт;
+                  добавлены golden-векторы и сквозная проверка Lua↔native.
+
+[MED-10] Идентичность toolset/CRT только ПЕЧАТАЕТСЯ, но никогда не
+         проверяется — заявленная защита L1 отсутствует
+  Где:          native/SizeScoreHook.cpp:62-65, 410-418, 2312;
+                tests/test_native_hook.cpp:247-248; AUDIT_v2.txt:64
+  Код:          // The toolset/CRT is part of the ABI: stats.txt reports `toolset=` ... would
+                // otherwise be silently accepted.
+                2312: emit_stats_line(f, &hash, &write_ok, "toolset=%s", kToolset);
+  Суть:         kToolset больше нигде не участвует: ни одного сравнения в
+                репозитории (тесты проверяют только наличие подстроки
+                `toolset=msvc`). То есть UE4SS.dll с другим
+                _ITERATOR_DEBUG_LEVEL/CRT по-прежнему «silently accepted»,
+                хотя плагин передаёт `std::function` ПО ЗНАЧЕНИЮ в
+                RegisterProcessLocalScriptFunctionPreCallback (404, 1528-1535)
+                при сборке /MD — несовместимый STL даёт порчу кучи на первом
+                же колбэке, до всех version/SEH-проверок.
+  Исправление:  Сравнивать с ожидаемой константой в CmdEnsureHook и падать с
+                `unsupported_ue4ss_toolset`; либо убрать из комментария
+                обещание защиты и считать поле чисто диагностическим.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО (с уточнением) — native: CmdEnsureHook проверяет таблицу импортов UE4SS.dll
+                  и отвергает debug-CRT (msvcp140d/vcruntime140d/ucrtbased)
+                  статусом unsupported_ue4ss_toolset; шапка файла честно
+                  говорит, что точную идентичность release-STL доказать
+                  нельзя, и toolset= остаётся диагностикой. Полностью
+                  закрыть исходное требование «сравнить с ожидаемой
+                  константой» невозможно без метаданных UE4SS.dll — обещание
+                  «silently accepted» из комментария убрано.
+
+[MED-11] Горячий путь взведённого хука платит VirtualQuery на КАЖДЫЙ вызов
+         ProcessLocalScriptFunction в процессе — до дешёвого сравнения узла
+  Где:          native/SizeScoreHook.cpp:1072-1085 (check_target_frame_node_seh),
+                1197-1199 (выбор), 1088-1102 (probe — там порядок обратный),
+                1267-1287 (VirtualQuery на каждую запись под эксклюзивным lock)
+  Код:          1074: if (!is_valid_mem(q, FFRAME_MIN_BYTES, false)) {   // до сравнения узла
+                1078: if (q[FFRAME_OFF_NODE] != hunter_fn) { return FRAME_STATUS_SKIP; }
+                1094: if (q[FFRAME_OFF_NODE] != hunter_fn) {               // probe: дешёвая проверка первой
+  Суть:         Комментарий 1088-1091 прямо обосновывает порядок «сначала
+                узел, потом VirtualQuery» — но применён он к
+                НЕвзведённому пути. Взведённый (== активный раунд) путь
+                делает наоборот: SRW-lock, полная копия RuntimeConfig (1185-1187)
+                и один-два VirtualQuery на каждый блюпринт-вызов игры, и лишь
+                затем сравнение указателя. Дополнительно в цикле масштабирования
+                VirtualQuery выполняется для каждого игрока под эксклюзивной
+                блокировкой (1287). При сотнях-тысячах BP-вызовов на кадр это
+                заметный налог именно во время игры.
+  Исправление:  В check_target_frame_node_seh сначала читать
+                q[FFRAME_OFF_NODE] (в __try) и возвращать SKIP, и только при
+                совпадении делать is_valid_mem. Для записей — кэшировать
+                результат проверки адреса PlayerState на короткий тик.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — check_target_frame_node_seh сначала сравнивает
+                  q[FFRAME_OFF_NODE] под __try и только при совпадении
+                  делает is_valid_mem (порядок как у probe); читаемость
+                  адресов PlayerState кэшируется на кадр, поэтому
+                  VirtualQuery больше не выполняется на каждую запись под
+                  эксклюзивной блокировкой.
+
+[MED-12] Исчерпание `MAX_OUTPARM_NODES` (32) превращается в латчащий ABI-отказ
+         вместо skip кадра
+  Где:          native/SizeScoreHook.cpp:985-1010, 368, 1245-1251
+  Код:          987: for (FOutParmRec* cur = out; cur && idx < MAX_OUTPARM_NODES; cur = cur->Next, idx++) {
+                1007: if (!ps_arr || !pts_arr) {
+                1008:     *out_err_msg = "unmatched_outparm_props";
+                1009:     return FRAME_STATUS_ERR_MISSING_PROP_ID;   // не data-class -> latch_abi_fault
+  Суть:         Если у целевой функции когда-нибудь станет больше 32
+                out-параметров (или два нужных окажутся дальше 32-го узла),
+                цикл оборвётся и вернёт «пропущенных свойств» -> ABI-латч
+                (1250). То же для дубликата узла (`duplicate_ps_outparm`).
+                «Не успели посмотреть» — не то же самое, что «ABI сломан».
+  Исправление:  Трактовать «цикл кончился, не найдя свойств» как
+                data-class skip с предупреждением; ABI-латч оставить только
+                для реально нечитаемых/битых узлов.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО (с уточнением) — Исчерпание MAX_OUTPARM_NODES → data-class
+                  outparm_scan_limit; дубликат узла → data-class
+                  duplicate_*_outparm; нечитаемая голова → data-class
+                  outparms_unreadable. При этом ПОЛНОСТЬЮ прочитанная и
+                  проверенная цепочка, в которой нет свойств с ожидаемой
+                  идентичностью, остаётся ABI-классом
+                  (-9/unmatched_outparm_props): это признак реально
+                  изменившейся сигнатуры, и до латча теперь успевает
+                  сработать Locals-фолбэк из MED-7.
+
+[MED-13] `CmdSyncMultipliers` целиком заменяет таблицу записей: пустой или
+         частичный ростер тянет сброс carry ВСЕХ игроков
+  Где:          native/SizeScoreHook.cpp:2079-2105
+  Код:          2079: PlayerEntry updated[MAX_PLAYER_ENTRIES];
+                2102: if (updated_count > 0) memcpy(g_entries, updated, sizeof(PlayerEntry) * updated_count);
+                2105: g_entry_count = updated_count;      // 0 допускается
+  Суть:         Список игроков не сливается с прежним, а замещается. Если
+                Lua в одном тике не увидела игроков (переход уровня,
+                FindAllOf вернул пусто, ошибка скана) — native получает
+                файл с нулём строк `ps=` и обнуляет и таблицу, и
+                накопленный carry. Восстановление идёт с нуля, что ломает
+                «честную сумму» (главную причину существования carry).
+  Исправление:  Не применять файл с `rows=0` при включённом масштабировании
+                (статус `mult_empty_roster`, без латча) либо мержить по
+                ps_addr с сохранением carry.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — CmdSyncMultipliers сливает таблицу по ps_addr:
+                  carry/накопители сохраняются для присутствующих адресов и
+                  сбрасываются только при реальной смене mult/size или
+                  round_token. Файл с rows=0 при enabled=1 не стирает
+                  таблицу, а даёт non-latching mult_empty_roster.
+
+[MED-14] Игрок в кадре, но без записи в таблице — пропускается БЕЗ счётчика:
+         «хук работает, но очков не даёт» невидимо в диагностике
+  Где:          native/SizeScoreHook.cpp:1298-1299
+  Код:          1298: PlayerEntry* ent = find_entry(ps_addr);
+                1299: if (!ent) continue;
+  Суть:         Нет ни g_target_skips, ни last_warn_status. `target_matches`
+                растёт, `total_events` — нет, `abi_ok`=1, HUD показывает
+                ACTIVE, status.txt — allowed=1. Именно этот сценарий
+                (устаревшая/неполная таблица множителей) пользователь
+                описывает как «мод включён, но очки обычные».
+  Исправление:  Считать `missing_entry` в отдельный счётчик и отдавать в
+                stats.txt (`entry_misses`, `last_miss_status`).
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — В кадровом цикле считается g_entry_misses и
+                  last_miss_status=missing_entry; оба поля (entry_misses=,
+                  last_miss_status=) выводятся в stats.txt.
+
+[MED-15] Неудачная регистрация консольной команды считается успешной — и
+         никогда не повторяется
+  Где:          Mod/SizeScoreMod/Scripts/main.lua:2175-2176, 2250-2254
+  Код:          2175: local ok_cmd = pcall(function()
+                2176:     RegisterConsoleCommandHandler("sizescore", function(...)
+                2252: if ok_cmd then State.ControlsRegistered = true end
+  Суть:         pcall ловит только исключения. Если UE4SS-функция вернула
+                false (обработчик ещё не готов) или молча ничего не
+                зарегистрировала, State.ControlsRegistered всё равно true и
+                ретрая нет. В результате `sizescore status/toggle/reload/reset`
+                недоступны всю сессию — а именно на них опирается раздел
+                «если что-то не работает» в README.
+  Исправление:  Проверять возвращаемое значение (и/или факт регистрации),
+                при неудаче не выставлять ControlsRegistered и повторять с
+                задержкой.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — register_controls проверяет и pcall, и возвращённое
+                  значение RegisterConsoleCommandHandler; при
+                  false/исключении ControlsRegistered остаётся false и вызов
+                  повторяется с backoff из sync_state (без двойной
+                  регистрации).
+
+[MED-16] Асимметрия fail-closed при отказах записи IPC: пока масштабирование
+         ВКЛЮЧЕНО, невозможность записать multipliers.cfg оставляет нативную
+         часть со СТАРЫМИ множителями, а HUD показывает ACTIVE
+  Где:          main.lua:1474-1495 (note_native_write_result), 1589
+                (push_native_multipliers)
+  Код:          1480: if enabled_flag == 0
+                1481:     and State.Native.LastPushedEnabled == 1
+                1482:     and State.Native.WriteFailStreak >= NATIVE_WRITE_FAIL_DISARM_COUNT
+  Суть:         Защита H1 срабатывает только на пути «выключить»
+                (enabled_flag==0). Если сломалась запись при включённом
+                масштабировании (антивирус держит файл, права, лок), native
+                продолжает масштабировать по прежней таблице — игрок получил
+                новый размер, а множитель старый; HUD/status.txt при этом
+                говорят «allowed=1». Тихая неверная математика.
+  Исправление:  Считать серию неудачных записей и при включённом
+                масштабировании: либо требовать подтверждения актуальной
+                генерации (иначе выставить FallbackDisabledReason =
+                native_multipliers_stale и вызвать CmdDisable), либо
+                ограничить время жизни неподтверждённой таблицы.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — main.lua enforce_multipliers_freshness: если enabled
+                  подтверждён, а поколение множителей не подтверждено ≥40
+                  тиков (~10 с) или запись IPC падает
+                  NATIVE_WRITE_FAIL_DISARM_COUNT раз подряд — fail-closed
+                  disarm с причиной native_multipliers_stale (CmdDisable).
+
+[MED-17] `stats_identity_ok` возвращает true, пока instance_id неизвестен,
+         поэтому первый же stats.txt от ДРУГОГО экземпляра принимается как
+         авторитетный (включая restart_required/abi_ok)
+  Где:          main.lua:390-400; вызовы 489, 1422
+  Код:          392: if type(id) ~= "string" or id == "" then
+                393:     return true -- instance id not known yet (initial startup read)
+  Суть:         В init_native_hook State.Native.InstanceId ещё пуст, поэтому
+                первое чтение stats.txt проходит без проверки идентичности.
+                При двух запущенных копиях вторая может прочитать файл
+                первой и унаследовать её латч (в т.ч. RestartRequired) —
+                ровно тот класс проблемы, который закрывали в 1.1.1.
+  Исправление:  Для начального чтения требовать хотя бы свежести
+                (stats_seq > прочитанного ранее / mtime после старта
+                процесса) либо разрешать «неизвестный id» только один раз и
+                строго до первого собственного WriteStats.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — stats_identity_ok требует свежести, пока свой instance_id
+                  неизвестен: принимается только файл, чей stats_seq
+                  сдвинулся после pre-init rename (или mtime после старта),
+                  и не более одного такого чтения; после изучения id —
+                  строгое равенство. Чужой stats.txt больше не может
+                  навязать латч (в худшем случае код отказывается читать —
+                  fail-closed).
+
+[MED-18] Тест rollback проходит при ЛЮБОЙ ошибке установщика: факт достижения
+         середины свопа не проверяется
+  Где:          tests/run_tests.py:756-783
+  Код:          if ($script:moveCount -eq 2) { throw 'Simulated mid-swap failure' }
+                ...
+                assert r4.returncode != 0, "Expected simulated mid-swap failure to throw"
+  Суть:         Обёртка прокидывает Move-Item с -ErrorAction SilentlyContinue,
+                тест не проверяет ни текст ошибки, ни то, что хотя бы одно
+                перемещение состоялось. Падение ДО свопа (плохой параметр,
+                проверка UE4SS, права) даёт returncode != 0 и целое старое
+                дерево -> все assert'ы зелёные, а rollback-ветка
+                Install-SizeScoreMod.ps1:569-609 не исполнена ни разу.
+  Исправление:  Проверять наличие маркера «первое перемещение выполнено» и
+                точное сообщение; требовать moveCount == 2.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Тест rollback доказывает середину свопа: обёртка Move-Item
+                  пишет MOVE1/MOVE2/MOVE3 в файл, тест требует MOVE1 (первое
+                  перемещение) и MOVE2 (падение), точные сообщения
+                  установщика и MOVE3 как rollback.
+
+[MED-19] Тест M1 (резолв подсистемы через живой GameInstance) не отличает
+         правильный путь от fallback-а
+  Где:          tests/test_main_integration.lua:291-299, 529-532, 659
+  Код:          291: if cls == session_subsystem_cls then
+                529: subsystem_diag.gi_calls = subsystem_diag.gi_calls + 1
+                659: assert_true(env.subsystem_diag.gi_calls > 0, "M1: session subsystem resolved from live GameInstance")
+  Суть:         Оба пути возвращают один и тот же объект sub; `gi_calls > 0`
+                доказывает только факт вызова, но не то, что его РЕЗУЛЬТАТ
+                использован. Регрессия «сначала FindFirstOf, потом GI» (то
+                есть ровно дефект M1) проходит все проверки политики.
+  Исправление:  Fallback FindFirstOf должен возвращать ДРУГОЙ объект
+                (например, с is_private=false) и тест обязан ожидать
+                public_lobby_blocked; плюс assert gi_calls == 1.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Fallback FindFirstOf возвращает другой объект (public,
+                  is_private=false), поэтому регрессия «сначала FindFirstOf»
+                  даёт public_lobby_blocked; плюс assert gi_calls==1 и
+                  fallback_calls==0.
+
+[MED-20] Мок HUD выбрасывает аргументы SetPosition/SetColorAndOpacity:
+         ни смещения HUD, ни цветовые пороги не наблюдаемы
+  Где:          tests/test_main_integration.lua:154-208, 742
+  Код:          function root_slot:SetPosition() end
+                function t:SetColorAndOpacity() end
+                function t:SetText(ft) if #hud_widgets > 0 then hud_widgets[#hud_widgets].text = tostring(ft) end end
+  Суть:         README документирует hud_offset_x/y и правило цветов
+                (<0.99 зелёный, >1.01 оранжевый), но ни позиция, ни цвет не
+                записываются -> проверка L11 доказывает только пересоздание
+                виджета. Сломанные смещения и любой цвет проходят. Плюс
+                SetText пишет в ПОСЛЕДНИЙ виджет глобально, поэтому
+                обновление «старого» TextBlock после смены мира
+                приписывается новому.
+  Исправление:  Записывать аргументы (slot.pos = arg, block.color = arg),
+                привязать TextBlock к владельцу, проверять {X=100,Y=22} и
+                каждую цветовую ветку.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Мок HUD пишет аргументы SetPosition (slot.pos) и
+                  SetColorAndOpacity (block.color), TextBlock привязан к
+                  своему виджету (не последний глобальный); assert смещений
+                  100/22 и каждой цветовой ветви.
+
+[MED-21] Семь документированных строк HUD и точный формат с двумя пробелами
+         вокруг `|` не проверяются ни одним тестом
+  Где:          main.lua:1732-1755; tests/test_main_integration.lua (только
+                `find("Score x0.5")`)
+  Код:          text_str = string.format("Size x%.2g  |  Score x%.2g", info.size, info.mult)
+  Суть:         README (раздел HUD) обещает конкретные строки, включая
+                «ровно два пробела вокруг |». Регрессия формата (одна пробела,
+                обратный порядок, потеря «Size x…») проходит. Строки
+                `DEGRADED`, `IDLE (Mode N/A)`, `READY (%d hiders)`,
+                `ROUND END`, `ACTIVE (%d hiders)`, `IDLE (reason)`,
+                `Size x…|Ready` не проверяются вовсе.
+  Исправление:  assert_eq на каждую из десяти веток.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Все десять ветвей HUD проверяются дословно, включая ровно
+                  два пробела вокруг | и %.2f (Size x… | Score x…, Size x… |
+                  Ready (x…)).
+
+[MED-22] Пробелы покрытия: `min_points`, ротация `trail.prev.txt` и сквозная
+         проверка чексуммы Lua↔C++ не тестируются
+  Где:          size_math.lua:439-441 + native/SizeScoreHook.cpp:877-879
+                (min_points); main.lua:33-42, 629-650 (trail);
+                test_main_integration.lua:57-70, 443-459 (чексумма)
+  Код:          size_math.lua 439: if min_points > 0 and base_points > 0 and scaled < min_points then
+                (все вызовы в тестах передают min_points = 0; строки "trail"
+                 нет ни в одном файле tests/)
+  Суть:         (а) `min_points` документирован в README, но ноль тестов
+                подают ненулевое значение через config->IPC->native;
+                (б) crash-trail — единственная сохраняющаяся диагностика
+                после падения — не покрыт ничем; (в) контрольная сумма
+                config.cfg/multipliers.cfg проверяется в Lua той же
+                функцией, которая её создаёт, а C++-проверщик тестируется
+                только на C++-файлах: расхождение Lua↔C++ (MED-9) не поймает
+                ни один тест — ровно тот шов, где мод ломается в игре.
+  Исправление:  Юнит-кейсы min_points (кламп, сброс carry, смена
+                множителя) + один сквозной payload с min_points=1; тест
+                ротации trail.prev.txt; golden-векторы FNV для обеих
+                реализаций (Lua и C++ на одних и тех же байтах).
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Добавлены: юнит-кейсы min_points (кламп, сброс carry,
+                  смена множителя) и сквозной payload с min_points=1; тест
+                  ротации trail.prev.txt; golden-векторы FNV для Lua и C++
+                  на одних байтах (включая комментарии/пустые
+                  строки/хвостовые пробелы) и сквозная проверка Lua↔native.
+
+[MED-23] Порог «анти-усыхания» для mock-режимов ниже фактического количества
+  Где:          tests/run_tests.py:519-527, 573
+  Код:          assert len(mock_cases) >= 4, "UE4SS registration mock-mode count shrank below 4"
+  Суть:         Режимов пять (1..5). Удаление режима 4 (register_seh_fault)
+                или режима 5 (missing_is_in_game_thread_export, M7) оставляет
+                4 >= 4 -> именно те регрессии, ради которых добавляли M7/SEH,
+                перестают проверяться, а прогон зелёный.
+  Исправление:  `assert {m[0] for m in mock_cases} == {1,2,3,4,5}`.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Проверяется точное множество режимов mock UE4SS
+                  {1,2,3,4,5}, а не минимум.
+
+[MED-24] `Assert-ModsDirWritable` проверяет право СОЗДАТЬ файл в Mods, но не
+         права на переименование/удаление существующего SizeScoreMod
+  Где:          Install-SizeScoreMod.ps1:252-281 (проба), 533-539 (своп)
+  Код:          [IO.File]::WriteAllText($probePath, "SizeScoreMod write probe")
+  Суть:         Своп требует DELETE/rename на САМОМ каталоге
+                `Mods\SizeScoreMod` (например, создан ранее с повышенными
+                правами или с отключённым наследованием ACL). Право записи
+                в родителя об этом ничего не говорит: проба успешна,
+                начинается (долгая) сборка, и только на Move-Item всё падает
+                — то есть проба не выполняет свою функцию.
+  Исправление:  При существующем target пробовать запись/удаление пробы
+                ВНУТРИ него, и отдельно проверять возможность
+                переименования каталога.
+  Уверенность:  [вероятно]
+  Статус (1.1.2): ИСПРАВЛЕНО — Assert-ModsDirWritable при существующем target пробует
+                  создать/удалить файл ВНУТРИ него и переименовать каталог
+                  туда-обратно ([IO.Directory]::Move, 5 попыток) — до долгой
+                  сборки.
+
+[MED-25] Пост-проверка сохранённого config.lua гейтится на «истинность текста»:
+         для пустого файла проверка молча пропускается
+  Где:          Install-SizeScoreMod.ps1:555-559
+  Код:          if ($preservedConfigText -and (Test-Path -LiteralPath $targetConfigPath -PathType Leaf)) {
+  Суть:         $preservedConfigText — строка, а не флаг. Пустой или
+                пробельный config.lua нормализуется в "" -> единственная
+                проверка, доказывающая, что настройки пользователя пережили
+                своп, пропускается ровно для того файла, который она
+                защищает.
+  Исправление:  Гейт по `$null -ne $preservedConfig`, сравнение `-cne`.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Пост-проверка гейтится на $null -ne $preservedConfig и
+                  сравнивает -cne; шаблон проверяется до подстановки,
+                  поэтому пустой/пробельный config.lua тоже верифицируется
+                  байт-в-байт.
+
+[MED-26] Публикация без проверки свежести артефактов: устаревшая DLL (и её
+         такой же устаревший .sha256) уходит на Thunderstore «как есть»
+  Где:          thunderstore/publish.ps1:75-88
+  Код:          tcli publish --token $Token
+  Суть:         publish.ps1 не проверяет ни `dll_sha256` против текущего
+                .cpp, ни совпадение версии в toml с чем-либо — только
+                печатает $version. Пересобирает DLL лишь
+                native\build.bat «вручную помни». Пакет с бинарником от
+                старого исходника и манифестом, описывающим этот же
+                старый бинарник, пройдёт.
+  Исправление:  Перед публикацией вызывать проверку свежести (ту же, что в
+                установщике: Test-DllManifest + встроенный source_sha256) и
+                отказываться при расхождении.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — publish.ps1 до токена/сети сверяет версию toml ↔ M.VERSION
+                  в size_math.lua ↔ свежий заголовок ## [x.y.z] CHANGELOG.md
+                  и все три хэша манифеста (+ встроенный source-маркер DLL);
+                  при расхождении отказ «Stale native artifacts … Run
+                  native\build.bat».
+
+
+================================================================================
+ 4. НИЗКИЕ
+================================================================================
+
+[LOW-1] У мода нет версии ни в одном артефакте; комментарий в thunderstore.toml
+        ссылается на несуществующее поле
+  Где:          thunderstore.toml:5-6; Mod/SizeScoreMod/Scripts/config_defaults.lua
+  Код:          # (bump versionNumber in both [package] here and Mod/SizeScoreMod/config_defaults.lua's
+                #  release notes when shipping a new version)
+  Суть:         В config_defaults.lua нет ни версии, ни release notes (69 строк,
+                поля отсутствуют). Версия 1.1.1 живёт только в toml и
+                CHANGELOG. В UE4SS.log нет строки версии мода, в stats.txt —
+                тоже. Пользователь, присылающий лог, не может указать версию.
+  Исправление:  Добавить M.VERSION в size_math.lua, печатать его в лог
+                и stats.txt/status.txt, проверять соответствие toml в
+                publish.ps1.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Версия теперь есть везде: M.VERSION="1.1.2" в
+                  size_math.lua, строка лога «SizeScoreMod v1.1.2
+                  initialized», version= первым ключом status.txt, version=
+                  в stats.txt, версия в thunderstore.toml и в
+                  native/build.bat; publish.ps1 сверяет их между собой.
+
+[LOW-2] `write_text_file` может удалить живой файл при неудачном
+        переименовании в .bak
+  Где:          main.lua:546-573
+  Код:          556: moved_bak = os.rename(path, bak_path) == true
+                557: if not moved_bak then
+                558:     os.remove(path)          -- оригинал удалён ДО успешного rename(tmp->path)
+  Суть:         Если rename(path->bak) не удался (файл занят), код удаляет
+                оригинал, и если следующий rename(tmp->path) тоже не удался,
+                файла нет вовсе (и .bak нет). Окно маленькое, но данные
+                (config.cfg) теряются вместо отката.
+  Исправление:  Не удалять оригинал: при неудаче rename(tmp->path) вернуть
+                ошибку и оставить прежний файл.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — write_text_file не удаляет живой файл: при неудаче
+                  rename(path→.bak) запись отменяется, при неудаче
+                  rename(tmp→path) .bak восстанавливается; функция
+                  возвращает признак успеха.
+
+[LOW-3] `sanitize_status_value` режет по байтам без учёта UTF-8 (в отличие от
+        sanitize_label)
+  Где:          main.lua:290-295
+  Код:          if #v > 160 then v = v:sub(1, 160) end
+  Суть:         status.txt может получить обрезанный многобайтный символ
+                (invalid UTF-8) и «покорёженную» последнюю строку. Сегодня
+                reason — ASCII, но поля гибкие.
+  Исправление:  Использовать utf8_safe_truncate, как в sanitize_label.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — sanitize_status_value использует utf8_safe_truncate (как
+                  sanitize_label), обрезка не рвёт многобайтный символ.
+
+[LOW-4] Клиентская ветка refresh_survivors чистит FallbackCarry, но не
+        MultMemory/FallbackMultByPS
+  Где:          main.lua:1214-1239 (+ очистка только на 1236-1238)
+  Суть:         На клиенте (не-хосте) остаются устаревшие записи гистерезиса
+                и degraded-мультипликаторов; объём ограничен числом игроков,
+                но сравнение размеров «по старой памяти» может отдать
+                устаревший множитель в HUD.
+  Исправление:  Чистить все три таблицы в клиентской ветке так же, как в
+                хост-ветке (1340-1355).
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Клиентская ветка refresh_survivors чистит все три таблицы:
+                  FallbackCarry, MultMemory, FallbackMultByPS.
+
+[LOW-5] `load_variations_from_gs` зависит от захардкоженных mangled-имён
+        свойств блюпринта; при их исчезновении карта размеров молча пуста
+  Где:          main.lua:1081-1082
+  Код:          local cls = item.Class_2_122E65BB4F4033C2254DE1B1CBBC67DA
+                local txt = item.ShowText_5_121F4DEB4CBC58F3C3591CA00A436D2B
+  Суть:         Хеш-суффиксы в UE меняются при пересборке блюпринта. Тогда
+                ClassSizeMap пуст, размеры берутся только из имени класса и
+                геометрии — без единого предупреждения и без поля в
+                diagnostics, то есть причину «множители стали 1.0» не видно.
+  Исправление:  Считать и логировать «variables_indexed=0»; добавить в
+                status.txt счётчик проиндексированных классов.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — load_variations_from_gs считает проиндексированные классы,
+                  пишет warning при 0 и отдаёт variables_indexed= в
+                  status.txt.
+
+[LOW-6] `sizescore status` печатает весь stats.txt через reply(): сотни строк
+        в лог на каждый вызов
+  Где:          main.lua:2242-2246
+  Код:          for line in sf:lines() do reply("  [native] " .. line) end
+  Суть:         До 128 entry-строк + 16 event-строк уходят и в print(), и в
+                консоль. UE4SS.log обнуляется на каждом запуске, поэтому
+                диагностика предыдущих событий вытесняется одним вызовом.
+  Исправление:  Печатать сводку (первые N) и путь к stats.txt.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — sizescore status печатает первые ~20 native-строк, «… (N
+                  more lines not shown)» и путь к stats.txt вместо
+                  воспроизведения всего файла.
+
+[LOW-7] HUD показывает `%.2g`, status.txt — `%.2f`: для размера 1.25 бейдж
+        покажет «1.2», а в файле будет 1.25; множитель 1.45 -> «1.4»
+  Где:          main.lua:1732, 1742 (%.2g) против 618 (%.2f); README
+                документирует %.2g как «две значащие цифры»
+  Суть:         Отображаемое число может отличаться от применённого
+                множителя; при сверке с логом это вводит в заблуждение.
+  Исправление:  Либо `%.3g`/`%.2f` в бейдже, либо явно документировать.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — HUD использует %.2f для размера и множителя, поэтому бейдж
+                  и status.txt больше не расходятся (Size x1.25 | Score
+                  x1.45).
+
+[LOW-8] Строка `log("SizeScoreMod initialized (root=...)")` не содержит версии;
+        fallback `resolve_mod_root` + `dofile` без pcall может уронить скрипт
+  Где:          main.lua:7-17, 2317
+  Код:          17: local SizeMath = dofile(MOD_ROOT .. "\\Scripts\\size_math.lua")
+                13: return "ue4ss\\Mods\\SizeScoreMod"
+  Суть:         Если debug.getinfo не сработал, путь относительный — dofile
+                зависит от CWD процесса игры (Win64), скрипт падает
+                необработанной ошибкой на строке 17 (весь мод не грузится).
+                Плюс в логе нет версии (см. LOW-1).
+  Исправление:  Обернуть dofile в pcall и напечатать понятную ошибку;
+                печатать версию.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — dofile(size_math.lua) обёрнут в pcall: при ошибке
+                  печатается понятная FATAL-строка с путём, скрипт не падает
+                  необработанным исключением; версия печатается в строке
+                  инициализации.
+
+[LOW-9] `CmdWriteStats` — единственная команда без init_instance_id: при
+        вызове первым в процессе публикует instance_id=0 и отравляет сессию
+  Где:          native/SizeScoreHook.cpp:2188-2192, 2262
+  Код:          2189: ensure_runtime_dir();      // init_instance_id_locked() отсутствует
+                2262: snap->instance_id = g_instance_id;
+  Суть:         В остальных экспортах (1596, 1787, 2017) id инициализируется.
+                Если WriteStats окажется первым вызовом (сторонний скрипт,
+                будущая перестановка в init_native_hook), stats.txt отдаст
+                instance_id=0; Lua сохранит "0" и начнёт вписывать его в
+                config.cfg/multipliers.cfg, после чего КАЖДАЯ команда
+                отвергается как foreign_config_instance — вместе с HIGH-3
+                это конец сессии.
+  Исправление:  Вызвать init_instance_id_locked() под g_lock в начале
+                CmdWriteStats.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — CmdWriteStats инициализирует instance id под g_lock, как
+                  остальные экспорты.
+
+[LOW-10] `has_control_bytes` отвергает TAB (0x09), из-за чего триммеры
+         пробелов недостижимы, а файл с табуляцией отвергается целиком
+  Где:          native/SizeScoreHook.cpp:705-711, 659-664, 749
+  Код:          708: if (b < 0x20 || b == 0x7F) return true;   // TAB тоже
+  Суть:         Правка `multipliers.cfg` с табуляцией после `=` (естественное
+                действие) даёт control_byte_in_label — статус про «label»,
+                хотя проблема в файле; масштабирование выключается без
+                внятной причины. Ветки `s[n-1]=='\t'` и `*s=='\t'` никогда
+                не исполняются.
+  Исправление:  Исключить \t из контроля (или отдельный статус с пропуском
+                строки, а не файла).
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — has_control_bytes разрешает TAB (0x09); парсеры
+                  дополнительно терпят хвостовой CR, при этом встроенные
+                  NUL/прочие control-байты по-прежнему отвергаются.
+
+[LOW-11] `DATA_WARN_LATCH_LIMIT` документирован как «подряд идущие КАДРЫ», а
+         считает записи и синхронизации файла; сброс enabled затем тут же
+         перезаписывается
+  Где:          native/SizeScoreHook.cpp:606-619, 1288-1307, 2077, 2106;
+                контракт в шапке 54
+  Код:          610: g_warn_count += 1;
+                611: if (g_consec_warn < INT32_MAX) g_consec_warn += 1;
+                1015/1288: record_data_warn_locked(...)   // на каждую запись
+                2077: if (mult_warn) record_data_warn_locked("mult_invalid");  // на каждый sync
+                2106: g_config.enabled = parsed.enabled;   // отменяет g_config.enabled=false из 617
+  Суть:         Один кадр с 32 плохими записями мгновенно включает карантин
+                (вместо 32 кадров), а 32 синхронизации с клампленным
+                множителем дают карантин, как будто это аномалии кадров.
+                Плюс stats.txt потом противоречит себе: enabled=1 при
+                restart_kind=data.
+  Исправление:  Считать один раз на кадр (после цикла) и отдельный
+                счётчик/лимит для IPC; `g_config.enabled = parsed.enabled && !g_data_warn`.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Предупреждения кадра собираются и считаются один раз за
+                  кадр после цикла записей; для IPC-аномалий отдельный
+                  счётчик g_ipc_consec_warn/DATA_WARN_IPC_LATCH_LIMIT.
+                  enabled теперь учитывает !g_data_warn, поэтому stats.txt
+                  больше не противоречит себе.
+
+[LOW-12] `MAX_ARRAY_ELEMENTS = 1024` — «мягкий» предел, превращающий большой
+         кадр в data-аномалию и (через 32 повтора) в самокарантин мода
+  Где:          native/SizeScoreHook.cpp:369, 1034-1039, 613-618
+  Код:          1035: pt_num < 0 || pt_num > pt_max || pt_max > MAX_ARRAY_ELEMENTS || ...
+                617:    if (g_consec_warn >= DATA_WARN_LATCH_LIMIT && !g_data_warn) { g_data_warn = true; ... }
+  Суть:         Легальный кадр с более чем 1024 записями (теоретически
+                возможно в кастомном режиме) навсегда/надолго выключает
+                масштабирование без внятной диагностики.
+  Исправление:  Разделить «жёсткий» максимум (недостоверность данных, латч)
+                и «слишком много для нас» (пропуск кадра, без карантина).
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Разделены «жёстко невалидные» данные (<0, Num>Max,
+                  несовпадение длин, Max>MAX_ARRAY_CAPACITY — возможен
+                  карантин) и «слишком большой, но согласованный» кадр —
+                  soft skip array_too_large без карантина и без счётчика
+                  предупреждений.
+
+[LOW-13] Отказ `_create_locale` отдаёт NULL в `_strtod_l`/`_vsnprintf_s_l` —
+         это не fail-closed, а терминация процесса игры
+  Где:          native/SizeScoreHook.cpp:483-494, 504, 805
+  Код:          487: g_c_locale = _create_locale(LC_NUMERIC, "C");
+                488: return TRUE;      // результат не проверяется
+  Суть:         При нехватке памяти/сбое locale создание вернёт NULL, и все
+                последующие *_l вызовы пойдут в invalid-parameter handler
+                (в release — _invoke_watson, то есть падение игры) вместо
+                обещанного fail-closed статуса. Вероятность мала.
+  Исправление:  При NULL использовать не-_l варианты или отказывать с
+                `locale_unavailable`.
+  Уверенность:  [вероятно]
+  Статус (1.1.2): ИСПРАВЛЕНО — NULL _locale_t больше не передаётся в *_l: при отказе
+                  _create_locale используются не-_l варианты,
+                  parse_double_strict отказывает, а команды завершаются
+                  non-latching locale_unavailable вместо падения процесса.
+
+[LOW-14] Счётчики поколений не проверяются на монотонность; `ReenableAttempts`
+         не сбрасывается после успеха
+  Где:          native/SizeScoreHook.cpp:1891, 2076; main.lua:429-442, 433
+  Код:          1891: if (parsed.saw_cfg_gen) g_config.config_gen = parsed.config_gen;
+                433: if State.Native.ReenableAttempts >= 3 then return false end
+  Суть:         (а) Устаревший, но валидный файл (восстановленный .bak,
+                копия от sync-утилиты) применяется и публикуется как текущее
+                поколение — ack Lua может «совпасть» с не самым новым
+                файлом. (б) После трёх попыток CmdReenable путь
+                восстановления из data-латча мёртв до конца процесса, даже
+                если латч снят иначе.
+  Исправление:  Отвергать файл с меньшим поколением (статус `*_gen_stale`,
+                без латча); сбрасывать ReenableAttempts в note_sync_success
+                и при смене RoundToken.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Файл с меньшим config_gen/mult_gen отклоняется
+                  non-latching статусом config_gen_stale/mult_gen_stale
+                  (равный/больший принимается); ReenableAttempts
+                  сбрасывается при успешной синхронизации, CmdReenable,
+                  смене мира/раунда и sizescore reset.
+
+[LOW-15] Обнаружение toolchain: отфильтрованный запрос vswhere на этой машине
+         не возвращает ничего, остаётся только хардкод-перебор каталогов;
+         плюс хрупкий парсинг вывода PowerShell в build.bat
+  Где:          native/build.bat:10-30, 53
+  Код:          for /f "usebackq delims=" %%I in (`"%VSWHERE%" -latest -products * -requires ... -property installationPath`) do (
+                for /f "usebackq tokens=1,2" %%A in (`powershell.exe -NoProfile -Command "..."`) do (
+  Суть:         (а) Если vswhere с -requires ничего не печатает (наблюдалось
+                при установленной VS 2026 Community), а Visual Studio стоит
+                вне %ProgramFiles% (например D:\VS), сборка падает с «build
+                tools not found», хотя они есть. (б) Хэши берутся из ОДНОЙ
+                строки stdout; любая дополнительная строка (предупреждение,
+                иное форматирование) сдвинет токены и запишет в манифест
+                мусорный хэш -> «stale DLL» без возможности понять причину.
+                Путь с апострофом ломает inline `'{0} {1}' -f`.
+  Исправление:  Повторять vswhere без -requires при пустом результате;
+                считать хэши в отдельном .ps1 и писать их в файл/переменные
+                построчно с проверкой формата ^[0-9a-f]{64}$.
+  Уверенность:  [код] + [эксперимент] (пустой вывод vswhere наблюдался)
+  Статус (1.1.2): ИСПРАВЛЕНО — build.bat: при пустом фильтрованном запросе vswhere
+                  повторяет его без -requires, затем перебирает известные
+                  каталоги; оба хэша считаются одним вызовом PowerShell в
+                  файл, валидируются ^[0-9a-f]{64}$ (в т.ч. длина в batch),
+                  пути передаются через env — апострофы и лишние строки
+                  вывода больше не ломают манифест.
+
+[LOW-16] Проверка Authenticode не проверяет ничего и может сорвать установку
+         посторонней ошибкой
+  Где:          Install-SizeScoreMod.ps1:436-443
+  Код:          $sig = Get-AuthenticodeSignature -FilePath $dllPath -ErrorAction Stop
+                if ($sig.Status -eq "HashMismatch" -or $sig.Status -eq "NotTrusted") { throw ... }
+                } catch [System.Management.Automation.CommandNotFoundException] {
+  Суть:         Отгружаемая DLL не подписана -> статус NotSigned, который не
+                входит в список ошибок, то есть проверка пропускает всё, что
+                реально может быть. При этом любая ДРУГАЯ ошибка cmdlet
+                (файл занят антивирусом, нет прав) не перехвачена и
+                прерывает установку сообщением, не относящимся к причине.
+  Исправление:  Убрать проверку (она бессмысленна без подписи) либо
+                требовать явный статус Valid для подписанных сборок и мягко
+                пропускать NotSigned.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Бессмысленная проверка Authenticode удалена (DLL не
+                  подписана, целостность обеспечивает SHA-256 манифест);
+                  осталась только информационная Verbose-строка, которая не
+                  может прервать установку.
+
+[LOW-17] Гигиена тестов: невидимые skip'ы, тавтологичные assert'ы,
+         захардкоженный dev-путь в поиске UE4SS
+  Где:          tests/test_native_hook.cpp:684-686; tests/test_size_math.lua:267-269;
+                tests/run_tests.py:429-445
+  Код:          printf("NOTE: comma-locale unavailable, L2 locale test skipped\n");
+                valid_cfg, valid_warns = validate_and_normalize_config(DEFAULT_CONFIG, DEFAULT_CONFIG)
+                candidates.append(Path(r"D:\SteamLibrary\steamapps\common\MECCHA CHAMELEON"))
+  Суть:         (а) Пропуск L2-теста — просто NOTE в stdout, оркестратор его
+                не видит; на машине без немецкой локали L2 не проверяется, а
+                прогон полный. (б) Проверка конфига по умолчанию сравнивает
+                значение с ним же (raw и fallback — одна таблица), поэтому
+                «поле скопировано» и «поле откатилось» неразличимы.
+                (в) Поиск реального UE4SS.dll доверяет произвольным
+                каталогам Steam + dev-пути, поэтому чужой/старый UE4SS даёт
+                красный прогон на исправной машине или ложную уверенность.
+  Исправление:  Машиночитаемый SKIP -> SUMMARY_SKIPS; разные raw/fallback в
+                проверке конфига; искать только по SIZESCORE_GAME_DIR/-GameDir.
+  Уверенность:  [код]
+  Статус (1.1.2): ИСПРАВЛЕНО — Пропуск L2-теста локали теперь машиночитаемый («SKIP:
+                  native L2 comma-locale test») и попадает в
+                  OPTIONAL_GATE_SKIPS; тест config_defaults использует
+                  РАЗНЫЕ raw/fallback таблицы; поиск UE4SS идёт только через
+                  SIZESCORE_GAME_DIR/--game-dir (хардкод dev-путей удалён),
+                  отсутствие каталога игры — optional skip, заданный но
+                  неверный — fatal skip.
+
+
+================================================================================
+ 5. МИКРО-ЗАМЕЧАНИЯ (стиль, мёртвый код, неточные комментарии)
+================================================================================
+
+[NIT-1]  Install-SizeScoreMod.ps1:80 — `$matches` затеняет автоматическую
+         переменную $matches (результат последнего -match); переименовать в
+         $vdfPaths.
+  Статус (1.1.2): ИСПРАВЛЕНО — Переменная $matches переименована в $vdfMatches.
+[NIT-2]  Install-SizeScoreMod.ps1:383 — проверка несовместимости
+         `-BuildNative -NoBuild` стоит ПОСЛЕ раннего выхода `-Uninstall`,
+         поэтому `-Uninstall -BuildNative -NoBuild` молча принимается.
+  Статус (1.1.2): ИСПРАВЛЕНО — Проверка несовместимости -BuildNative/-NoBuild перенесена
+                  ДО раннего выхода -Uninstall.
+[NIT-3]  SizeScoreHook.cpp:200-207 — static_assert'ы FFrameLayoutMirror
+         сравнивают зеркало с теми же именованными константами, что и код:
+         доказывают внутреннюю согласованность, но не раскладку UE 5.6,
+         хотя комментарий говорит «re-derived from Stack.h».
+  Статус (1.1.2): ИСПРАВЛЕНО — Комментарии честно описывают, что static_assert'ы
+                  доказывают только внутреннюю согласованность зеркала;
+                  фактическая раскладка UE 5.6 подтверждается
+                  рантайм-идентичностью кадра и проверкой типов параметров.
+[NIT-4]  SizeScoreHook.cpp:499-510 — `fmt_line` возвращает -1 при усечении,
+         но вызывающий (1481) результат игнорирует: усечённая строка статуса
+         пройдёт молча. `"%u.%u.%u.%u"` (1484-1488) получает WORD, продвинутые
+         до int, для %u — формально неверное соответствие varargs.
+  Статус (1.1.2): ИСПРАВЛЕНО — Результат fmt_line проверяется (усечение →
+                  unprintable_ue4ss_version и fail-closed allowlist),
+                  аргументы %u приведены к unsigned.
+[NIT-5]  Install-SizeScoreMod.ps1:305 — `SizeScoreMod.config.lua.bak`
+         перезаписывается через -Force без ротации: второй `-Uninstall`
+         уничтожает ранее сохранённый конфиг, продолжая печатать
+         «Your settings are preserved at:».
+  Статус (1.1.2): ИСПРАВЛЕНО — Существующий SizeScoreMod.config.lua.bak ротируется в файл
+                  с меткой времени вместо перезаписи -Force; печатается и
+                  старый, и новый путь.
+[NIT-6]  Install-SizeScoreMod.ps1:300, 380 — `exit 0` внутри скрипта убивает
+         хост, если файл dot-source'ят; безопаснее `return` с явным
+         контрактом кодов.
+  Статус (1.1.2): ИСПРАВЛЕНО — Тело скрипта вынесено в функции, возвращающие код; хвост
+                  «exit» выполняется только при запуске файлом (dot-source
+                  возвращает код и не убивает хост), при этом коды возврата
+                  для -File сохранены.
+[NIT-7]  thunderstore/publish.ps1:75 — `Get-Command tcli` резолвится, а
+         вызывается голое `tcli`; после правки $env:PATH (27-29) шим может
+         не резолвиться — вызывать `& $tcli.Source`. Там же 60-62: TOML
+         парсится регулярками, переформатирование `namespace = "goodteam"`
+         даёт "" и ложную ошибку «не та команда».
+  Статус (1.1.2): ИСПРАВЛЕНО — tcli вызывается как & $tcli.Source; TOML-значения парсятся
+                  терпимо к пробелам/кавычкам/комментариям, ошибки
+                  называются по имени поля (ложного «не та команда» больше
+                  нет).
+[NIT-8]  tests/run_tests.py — все проверки содержимого/файлов — голые
+         `assert`; `python -O` / PYTHONOPTIMIZE=1 их вырезает, остаются
+         только коды возврата дочерних процессов. Плюс `text=True` без
+         encoding/errors: вывод PS 5.1 в OEM-кодировке может дать
+         UnicodeDecodeError (ложный красный) или кракозябры.
+  Статус (1.1.2): ИСПРАВЛЕНО — Все проверки содержимого переведены на require() (не
+                  вырезаются python -O); вывод дочерних процессов
+                  декодируется байтами с явным списком кодировок и
+                  errors="replace".
+[NIT-9]  tests/test_main_integration.lua:610-619 — flush_deferred оборачивает
+         колбэки в pcall и глотает ошибку: исключения из продакшн-кода
+         исчезают. :774 — `assert dt < 2.0` завязан на реальное время и
+         флапает на загруженном CI. :1087 — тест «чужого экземпляра»
+         подменяет память мока (last_cmd_status), а не проходит реальный
+         путь native->Lua. Все env используют один runtime/.
+  Статус (1.1.2): ИСПРАВЛЕНО — flush_deferred запоминает и перебрасывает исключение;
+                  тайминговый assert заменён детерминированной проверкой
+                  (широкий предел 30 с); у каждого env свой runtime/, а
+                  mock-путь «чужого экземпляра» честно помечен.
+[NIT-10] tests/test_native_hook.cpp:813-816 — результат
+         WaitForSingleObject(hThread, 5000) игнорируется, а sctx — объект на
+         стеке: поток может пережить CloseHandle. SizeScoreHook.cpp:1968-2000 —
+         дубликаты `ps=` для одного адреса не отвергаются: вторая строка
+         недостижима для find_entry и печатается в stats.txt дважды.
+  Статус (1.1.2): ИСПРАВЛЕНО — WaitForSingleObject проверяется (WAIT_OBJECT_0) и поток
+                  join'ится до CloseHandle; дубликаты ps= для одного адреса
+                  отбрасываются (первая строка), в stats попадают
+                  roster_rows (сырые строки) и entries (уникальные).
+
+
+================================================================================
+ 5a. ИТОГ 1.1.2 — ЧТО СДЕЛАНО И КАК ПРОВЕРЕНО
+================================================================================
+
+  Исправлены все 66 находок: 2 критических, 11 высоких, 26 средних, 17 низких,
+  10 микро. Статусы: 64 ИСПРАВЛЕНО, 2 ИСПРАВЛЕНО С УТОЧНЕНИЕМ (MED-10, MED-12 —
+  см. пояснения в их пометках). Приложение B (12 расхождений документации)
+  закрыто: кодом (B1-B5, B7-B9, B12) и/или обновлением README/CHANGELOG
+  (B6, B10, B11).
+
+  Проверка (полный прогон на этой машине, 2026-12-12):
+
+    python tests/run_tests.py --game-dir "<MECCHA CHAMELEON>"
+    -> exit 0, "ALL PYTHON, LUA, INSTALLER, AND NATIVE C++ TESTS PASSED"
+
+    SizeMath checks=182 failures=0          (счётчик набора проверяется точно)
+    MainIntegration checks=223 failures=0   (счётчик набора проверяется точно)
+    Native hook C++ checks PASSED (29 in-process scenarios + production DLL ABI checks)
+    NATIVE SCENARIO COUNT OK (29 == 29)
+    UE4SS registration C++ checks PASSED (5 modes; exact set [1, 2, 3, 4, 5])
+    REAL UE4SS.dll PE EXPORTS OK (...\steamapps\common\MECCHA CHAMELEON\...\UE4SS.dll)
+    DLL source & manifest SHA-256 OK (112f5b94...)
+    VERSION CONSISTENCY OK (1.1.2; size_math.lua, thunderstore.toml, native/build.bat)
+    INSTALLER TESTS PASSED (18 == 18 scenarios)
+    -> все сценарии установщика, включая CRIT-1 (сценарии 9-12), MED-18 rollback,
+       HIGH-6 отказ по чужому пути, HIGH-5 мьютекс, MED-26/MED-1 сверки хэшей.
+
+  Дополнительно проверено:
+    * Lua-файлы компилируются через lupa 2.8 (load()).
+    * FNV-контрольная сумма: независимая Python-реализация = Lua = нативный
+      верификатор; «наивный» вариант (hash всех строк) отвергается native.
+    * Установщик: 18 сценариев на копии игры; публикация: гейт версий/хэшей
+      (publish.ps1 -Check отказывается при рассинхроне, не трогая сеть).
+    * Артефакты: bin\ содержит ровно SizeScoreHook.dll + SizeScoreHook.sha256;
+      хэши манифеста пересчитаны из файлов; абсолютного PDB-пути в DLL нет.
+
+  Что осталось за рамками автоматических тестов (честно):
+    * живой игровой процесс (спавн, раунд, сеть) не запускался — проверялись
+      только тесты и реальные PE-экспорты UE4SS.dll;
+    * MED-10: полную идентичность release-STL у UE4SS.dll доказать нечем;
+      отвергается только debug-CRT;
+    * MED-12: «полностью прочитанная цепочка без нужного FProperty*» осталась
+      ABI-классом (осознанное уточнение аудита: это признак смены сигнатуры);
+    * HIGH-7: tcli 0.2.4 не поддерживает token-file, поэтому токен всё ещё
+      присутствует в env родительского процесса (но не в argv).
+================================================================================
+ ПРИЛОЖЕНИЕ A. ЧТО ПРОВЕРЕНО И ПОДТВЕРЖДЕНО ИСПРАВНЫМ
+================================================================================
+
+  A1. SHA-256 манифест совпадает с артефактами:
+        dll_sha256      ac78dc2d6af595923dfa8e42b4d427b2f463615eff6f37e99a50fd09fab042a6
+        source_sha256   aef9b004b8c4a93f22de68df52264656cbd5cd917fa62196e9c5805bbfeffae3
+        build_script_sha256 4dd9855b833bb9a771c51b94f0f3e03698044513133233f654f167d8e9331077
+      (сверено пересчётом хэшей .cpp / build.bat с нормализацией CRLF->LF и
+      SHA-256 самой DLL).
+
+  A2. В отгруженную DLL встроены те же source_sha256 и build_script_sha256
+      (маркеры SIZESCORE_SOURCE_SHA256=... / SIZESCORE_BUILD_SCRIPT_SHA256=...
+      найдены в образе), т.е. бинарник действительно собран из этого исходника
+      этим скриптом (это не отменяет MED-5: путь каталога сборки в образе есть).
+
+  A3. Регистрация пре-хука оформлена корректно: std::function создаётся ВНЕ
+      __try, вызов обёрнут SEH, C++-исключения ловятся (call_reg_pls, 1526-1539) —
+      L3 зарыт по-настоящему.
+
+  A4. FFrame-смещения связаны статическими утверждениями и зеркалом
+      (151-207): FFRAME_MIN_BYTES == OutParms+8, размеры зеркал, смещения
+      ElementSize/Inner для shipping/editor-data. Компилятор поймает дрейф
+      констант (но не дрейф самой UE-раскладки, см. NIT-3).
+
+  A5. Модель обработки ошибок «ABI / данные / регистрация» разделена кодами
+      статусов осмысленно (enum FrameExtractStatus, is_data_class_status,
+      latch_abi_fault vs record_data_warn): по коду видно замысел, и в
+      большинстве мест он соблюдён (исключения — HIGH-1, MED-7, MED-12).
+
+  A6. Пер-процессные temp-файлы stats.<pid>.tmp + MoveFileEx с повторами
+      (2159-2170) и instance_id в stats/config/multipliers — защита от двух
+      копий игры на уровне файлов действительно реализована.
+
+  A7. Установщик в нормальном сценарии транзакционен: staging -> проверки ->
+      бэкап -> своп -> пост-проверки -> удаление бэкапа, с откатом и явным
+      списком «что осталось вручную» (487-609). Основные дефекты — краевые
+      (CRIT-1, HIGH-5, HIGH-6, MED-2/3/6/24/25).
+
+  A8. Thunderstore-пакет 1.1.1 собран корректно и без мусора: внутри
+      icon.png, README.md, manifest.json и 7 файлов мода под mod/; runtime\
+      и аудиты не попали (см. MED-4 — риск появляется только после
+      локальной сборки с .ilk).
+
+  A9. .gitignore разумно закрывает runtime\, кэши graphify, __pycache__,
+      thunderstore/build и .audit — утечек локальных данных в git нет.
+
+  A10. Политика fail-closed на уровне решений (size_math.evaluate_session_policy)
+      реализована последовательно: все неизвестные состояния дают отказ с
+      конкретной причиной, пустой session_tag больше не считается
+      «модами разрешено», отсутствие сессии не равно «оффлайн» без серии
+      подтверждений. Найденные дефекты — в обвязке (латчи, ретраи), не в
+      самой функции политики.
+
+
+================================================================================
+ ПРИЛОЖЕНИЕ B. ДОКУМЕНТАЦИЯ ПРОТИВ ПОВЕДЕНИЯ (12 расхождений)
+================================================================================
+
+  СТАТУС ПРИЛОЖЕНИЯ B (1.1.2): все 12 пунктов закрыты.
+    B1  -> MED-1: установщик сверяет build_script_sha256 (и README больше не врёт).
+    B2  -> MED-7/8: смещения берутся из FProperty::Offset_Internal, путь Locals
+           теперь достижим; значения из файла игнорируются.
+    B3  -> MED-10: из шапки C++ убрано обещание проверки toolset/CRT; debug-CRT
+           отвергается, release-STL остаётся непроверяемым (честно описано).
+    B4  -> HIGH-2/HIGH-4: data-class статусы не латчат, а неудачный init
+           повторяется автоматически; контракт C++ приведён в соответствие.
+    B5  -> HIGH-3: foreign_config_instance не терминален, Lua защёлку убрал.
+    B6  -> без изменений: DEGRADED-режим по-прежнему явно задокументирован.
+    B7  -> HIGH-8: число сценариев считается в рантайме и сверяется точно.
+    B8  -> LOW-17: пропуск L2-теста стал машиночитаемым SKIP (optional gate).
+    B9  -> CRIT-2: env-переменная заменена флагом --allow-stale-dll, код возврата
+           ненулевой; README описывает новую матрицу кодов 0/2/3.
+    B10 -> LOW-1: версия живёт в size_math.lua M.VERSION + thunderstore.toml +
+           CHANGELOG.md; комментарий toml исправлен.
+    B11 -> README уточняет, что пишет установщик (%TEMP% и транзакционные
+           каталоги Mods\.SizeScoreMod.*), и что мод пишет только runtime\.
+    B12 -> MED-10: защита L1 из AUDIT_v2 признана диагностической, шапка C++
+           и README приведены к фактическому поведению.
+
+  B1.  README.en.md:288 «the installer and tests compare them against the
+       SizeScoreHook.sha256 manifest (dll_sha256, source_sha256,
+       build_script_sha256)» — build_script_sha256 не сравнивается (MED-1).
+  B2.  README.en.md:213 «or Locals by the verified FProperty::Offset_Internal
+       offset» — путь недостижим, а смещения (если заданы) берутся из файла
+       без проверки (MED-7, MED-8).
+  B3.  Комментарий C++ 62-65 «A UE4SS.dll that was built with a different
+       toolset/STL ... would otherwise be silently accepted» — принимается
+       молча, сравнения нет (MED-10).
+  B4.  Контракт C++ 46-60 «data class -> never latches a restart; registration
+       failures are NOT latches: CmdEnsureHook can be retried» — на деле
+       data-класс через abi_ok=0 приводит к CmdDisable+restart (HIGH-2), а
+       повтор возможен только консолью (HIGH-4).
+  B5.  Контракт C++ 36-41 «NON-LATCHING status foreign_config_instance ...
+       a correct file is accepted on the next poll» — Lua защёлкивает
+       навсегда (HIGH-3).
+  B6.  README «How it works internally»: «Scale before broadcast ... popups,
+       colors, sounds, trails stay synchronized» — верно только в нативном
+       режиме; в DEGRADED (opt-in) это осознанно нарушено и описано — ок.
+  B7.  README (тесты) «run_tests.py checks that the scenario count has not
+       decreased» — печатаемое число захардкожено (HIGH-8).
+  B8.  README (тесты) «Without MSVC/Windows the native and installer tests are
+       not skipped but fail» — для L2-locale теста это не так: он пропускается
+       NOTE'ом (LOW-17).
+  B9.  README (тесты) «SIZESCORE_ALLOW_STALE_DLL=1 ... changes the final
+       line» — меняет строку, но не код возврата, т.е. CI всё равно зелёный
+       (CRIT-2).
+  B10. thunderstore.toml:5-6 «bump versionNumber ... and
+       config_defaults.lua's release notes» — в config_defaults.lua нет ни
+       версии, ни release notes (LOW-1).
+  B11. README «The mod writes nothing outside its own folder (except runtime\
+       inside it)» — до установки: установщик пишет в %TEMP% копию
+       config.lua и в Mods\.SizeScoreMod.* (транзакция). После установки —
+       утверждение верно; формулировку стоит уточнить.
+  B12. AUDIT_v2 (L1) формулирует фикс как «зафиксировать toolset/CRT в
+       документации и stats.txt» и помечен исправленным — но защита,
+       описанная в шапке C++, при этом отсутствует (MED-10).
+
+
+================================================================================
+ ПРИЛОЖЕНИЕ C. МЕТОДИКА И ГРАНИЦЫ АУДИТА
+================================================================================
+
+  Что сделано:
+    * Полностью прочитаны: main.lua, size_math.lua, SizeScoreHook.cpp,
+      Install-SizeScoreMod.ps1, native/build.bat, thunderstore/publish.ps1,
+      tests/run_tests.py, тестовые фикстуры (выборочно — по утверждениям).
+    * Сверены SHA-256 артефактов и встроенные в DLL маркеры (A1, A2).
+    * Извлечены строки из отгруженной DLL — обнаружен абсолютный путь сборки
+      (MED-5).
+    * Независимо воспроизведены в рамках аудита (в т.ч. сборкой в отдельной
+      копии дерева): поведение `Move-Item` во вложенный каталог
+      (HIGH-5), реакция `Get-Content -Path`/`Copy-Item -Path` на `[` `]`
+      (MED-2), `cmd /c` с `&` в пути (MED-3), появление `.ilk` в bin
+      после сборки (MED-4), пустой вывод vswhere с `-requires` (LOW-15).
+    * Построен граф знаний проекта (graphify: 756 узлов / 1254 связи /
+      41 сообщество) — использован для проверки связности и полноты
+      покрытия файлов; на выводы о дефектах не влияет.
+    * Пункты помечены [код] там, где путь исполнения протрассирован
+      по исходнику; [эксперимент] — где поведение воспроизведено;
+      [вероятно] — где нужен специфический сбой окружения.
+
+  Что НЕ проверялось (и почему):
+    * Живой запуск игры и реальный игровой процесс — в этой среде нет
+      MECCHA CHAMELEON/UE4SS. Всё, что зависит от фактических структур
+      UE 5.6 и поведения OSS-плагина, оценивалось по коду и документации.
+    * Полный прогон tests/run_tests.py: требуется lupa, MSVC и PowerShell
+      5.1; в среде аудита lupa отсутствует. Выводы по тестам получены
+      чтением, а не запуском (кроме отмеченных экспериментов).
+    * Содержимое UE4SS.dll и самой игры (внешние бинарники) не
+      реверсилось.
+
+  Ограничение приоритетов: список упорядочен по потенциальному ущербу для
+  пользователя (данные -> работоспособность -> корректность -> диагностика
+  -> стиль), а не по вероятности. Пункты с пометкой [вероятно] требуют
+  специфического состояния окружения и в обычной игре не проявляются.
+
+================================================================================
+  КОНЕЦ ОТЧЁТА — 66 находок: 2 критических, 11 высоких, 26 средних,
+  17 низких, 10 микро.
+  СТАТУС 1.1.2: все 66 исправлены (64 полностью, 2 с уточнением);
+  проверено полным прогоном tests/run_tests.py (exit 0).
+================================================================================

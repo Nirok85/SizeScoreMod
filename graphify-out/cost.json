@@ -13,8 +13,16 @@
       "output_tokens": 0,
       "files": 13,
       "note": "incremental update: 9 code files via AST (cache hit), 4 docs via host-agent subagent (no API key)"
+    },
+    {
+      "date": "2026-12-12T15:57:50.378436+00:00",
+      "mode": "update",
+      "input_tokens": 19500,
+      "output_tokens": 28000,
+      "files": 30,
+      "note": "incremental update v1.1.3: 15 code files AST (4 cached), 9 docs via host-agent subagents, 1 image kept"
     }
   ],
-  "total_input_tokens": 32430,
-  "total_output_tokens": 12903
+  "total_input_tokens": 51930,
+  "total_output_tokens": 40903
 }
