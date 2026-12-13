@@ -108,6 +108,21 @@ Lua-логика, политика лобби, математика множит
 - Диагностика по-прежнему пишется в каталог конкретного процесса
   `runtime\i_<token>\`.
 
+### Публикация
+
+- **GitHub:** релиз
+  [v1.1.4](https://github.com/Nirok85/SizeScoreMod/releases/tag/v1.1.4) с двумя
+  архивами — `SizeScoreMod-v1.1.4.zip` (95 102 байта) и
+  `SizeScoreMod-v1.1.4-minimal.zip` (163 370 байт, с установщиком и `INSTALL.md`).
+- **Thunderstore:** пакет `goodteam-SizeScoreMod-1.1.4` опубликован в сообществе
+  MECCHA CHAMELEON — <https://thunderstore.io/c/meccha-chameleon/p/goodteam/SizeScoreMod/>.
+  Загружены ровно утверждённые байты: 103 706 байт, SHA-256
+  `282b2439a70be0a3d844db4a97c5cd32902abc40d9becdd86c9178d7f19dfcfd`; публичная
+  ссылка на скачивание отдаёт тот же файл. Страница обновлена с 1.1.1. Так как
+  `tcli`-загрузка упирается в недоступный из этой сети DigitalOcean Spaces,
+  использован one-shot эндпоинт `POST /api/experimental/submission/upload/`
+  (порядок действий — в `thunderstore/PUBLISHING.md` §6).
+
 ## [1.1.3] — 2026-12-12
 
 Релиз закрывает все 37 находок отчёта [PROJECT_AUDIT.txt](PROJECT_AUDIT.txt)

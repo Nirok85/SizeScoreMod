@@ -5,8 +5,8 @@ The package is published as **`goodteam/SizeScoreMod`** in the
 
 ## Complete release workflow
 
-Run every step from the repository root. The version is already `1.1.3`; the same
-procedure applies to any later bump.
+Run every step from the repository root. The version being released is the one held
+by the single version source below; the same procedure applies to any later bump.
 
 ### 1. Bump the single version source
 
@@ -138,9 +138,60 @@ Runs local verification, then the account check, then uploads the **exact ZIP
 that was validated locally** (`tcli publish --file …`). The default publish also
 holds the release build lock while staging/building/uploading.
 
+#### Fallback if the upload storage is unreachable
+
+`tcli` uploads the package in chunks to **presigned DigitalOcean Spaces URLs**.
+Some networks reset or time out connections to `*.digitaloceanspaces.com` while
+`thunderstore.io` itself works. The 1.1.4 release hit exactly that: the API was
+reachable, the token and team were valid, the package was built and validated, and
+only the chunk upload failed.
+
+The validated ZIP can then be uploaded through Thunderstore's **one-shot**
+endpoint (`POST /api/experimental/submission/upload/`), which streams the file
+through `thunderstore.io` instead of Spaces:
+
+```powershell
+ts-token                       # token resolves, team includes `goodteam`
+ts-publish -Package .\thunderstore\build\goodteam-SizeScoreMod-<version>.zip `
+           -Namespace goodteam -Community meccha-chameleon -Categories mods -Yes
+```
+
+`ts-publish` is the machine-wide helper described below
+(`%USERPROFILE%\.thunderstore\Publish-ThunderstorePackage.ps1`); without `-Yes`
+it only validates and prints the plan.
+
+Rules for using it:
+
+- Use it **only** after `publish.ps1 -Check` passed and the ZIP SHA-256 equals the
+  value recorded for that version in `thunderstore/approved-artifacts.json`.
+  `ts-publish` knows nothing about the approved-artifact registry, so the local
+  gate is what keeps finding 16 intact.
+- Upload the kept artifact from `thunderstore/build/`, never a fresh temporary
+  build (`tcli` stamps entry times, so the bytes differ).
+- Do not retry a partially failed `tcli publish` with a different ZIP; verify what
+  actually reached Thunderstore first (step 7).
+
 ### 7. Post-publish
 
-Verify the page and wait for listing review if the community requires it:
+Verify the uploaded artifact and the page:
+
+```powershell
+$version = '<version just published>'
+
+# latest version reported by the API — must be the version just released
+Invoke-RestMethod 'https://thunderstore.io/api/experimental/package/goodteam/SizeScoreMod/'
+
+# the public download must be byte-identical to the approved ZIP
+Invoke-WebRequest "https://thunderstore.io/package/download/goodteam/SizeScoreMod/$version/" `
+    -OutFile .\published.zip
+(Get-FileHash .\published.zip -Algorithm SHA256).Hash
+```
+
+The download's SHA-256 must equal the value recorded for that version in
+`thunderstore/approved-artifacts.json`. A mismatch means different bytes were
+published: versions are immutable, so publish a fixed version instead of
+retrying. Then check the page and wait for listing review if the community
+requires it:
 <https://thunderstore.io/c/meccha-chameleon/p/goodteam/SizeScoreMod/>.
 
 ## Package contents: staged release whitelist
