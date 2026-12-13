@@ -561,5 +561,115 @@ assert_eq(native_parse_invariant_decimal("0.5000"), 0.5, "AUDIT-18: native-style
 assert_near(native_parse_invariant_decimal(SizeMath.format_invariant(45, 4)), 45, 1e-6,
     "AUDIT-18: round trip emits bytes the native parser accepts with the same value")
 
+-- =========================================================================
+-- AUDIT 1.1.4 REGRESSIONS (math / policy helpers)
+-- =========================================================================
+
+-- AUDIT-17: deterministic DECIMAL midpoint rounding for override keys.
+assert_eq(SizeMath.normalize_size_key(1.005), "1.01",
+    "AUDIT-17: the decimal midpoint 1.005 rounds half-up, not down")
+assert_eq(SizeMath.normalize_size_key(1.015), "1.02",
+    "AUDIT-17: the decimal midpoint 1.015 rounds half-up, not down")
+assert_eq(SizeMath.normalize_size_key(0.004), nil,
+    "AUDIT-17: a size that normalizes to zero is rejected (sizes are positive)")
+assert_eq(SizeMath.normalize_size_key(0.5), "0.5", "AUDIT-17: 0.5 keeps its key")
+assert_eq(SizeMath.normalize_size_key(1.0), "1.0", "AUDIT-17: 1.0 keeps the one-decimal integer form")
+assert_eq(SizeMath.normalize_size_key(1.4), "1.4", "AUDIT-17: 1.4 keeps its key")
+assert_eq(SizeMath.normalize_size_key(1.25), "1.25", "AUDIT-17: 1.25 keeps the two-decimal form")
+assert_eq(SizeMath.normalize_size_key(1.4), SizeMath.normalize_size_key("1.4" and tonumber("1.4") or nil),
+    "AUDIT-17: equivalent numeric inputs normalize identically")
+assert_eq(SizeMath.normalize_size_key(1.005), SizeMath.normalize_size_key(tonumber("1.005")),
+    "AUDIT-17: a numeric-string midpoint normalizes exactly like the number")
+assert_eq(SizeMath.normalize_size_key(-1.0), nil, "AUDIT-17: negative sizes are rejected")
+assert_eq(SizeMath.normalize_size_key(0), nil, "AUDIT-17: zero is rejected")
+
+-- AUDIT-06: whitespace-only session tags are UNKNOWN (fail closed).
+assert_eq(SizeMath.normalize_session_tag("   "), nil, "AUDIT-06: three spaces are not a tag")
+assert_eq(SizeMath.normalize_session_tag("\t\t"), nil, "AUDIT-06: tabs are not a tag")
+assert_eq(SizeMath.normalize_session_tag("\n"), nil, "AUDIT-06: a newline is not a tag")
+assert_eq(SizeMath.normalize_session_tag(""), nil, "AUDIT-06: an empty string is not a tag")
+assert_eq(SizeMath.normalize_session_tag("  SearchTag_36  "), "SearchTag_36",
+    "AUDIT-06: a real tag is trimmed, not rejected")
+assert_eq(SizeMath.normalize_session_tag(nil), nil, "AUDIT-06: nil is not a tag")
+local base_policy_cfg = {
+    enabled = true,
+    require_private_lobby = true,
+    respect_no_mods_tag = true,
+    allow_offline_solo = true,
+    allow_lan_without_session = false,
+}
+local function policy_with_tag(tag)
+    return SizeMath.evaluate_session_policy({
+        state = "ok",
+        has_session = true,
+        settings_complete = true,
+        is_private = true,
+        session_tag = tag,
+        player_count = 2,
+        net_mode = 3,
+    }, true, base_policy_cfg)
+end
+local ok_space, reason_space = policy_with_tag("   ")
+assert_eq(ok_space, false, "AUDIT-06: a whitespace-only tag is blocked")
+assert_eq(reason_space, "session_tag_unknown_blocked", "AUDIT-06: the block reason is session_tag_unknown_blocked")
+local ok_tab, reason_tab = policy_with_tag("\t")
+assert_eq(ok_tab, false, "AUDIT-06: a tab-only tag is blocked")
+assert_eq(reason_tab, "session_tag_unknown_blocked", "AUDIT-06: tab reason is session_tag_unknown_blocked")
+local ok_nl, reason_nl = policy_with_tag("\n")
+assert_eq(ok_nl, false, "AUDIT-06: a newline-only tag is blocked")
+assert_eq(reason_nl, "session_tag_unknown_blocked", "AUDIT-06: newline reason is session_tag_unknown_blocked")
+local ok_valid, reason_valid = policy_with_tag("SearchTag_36")
+assert_eq(ok_valid, true, "AUDIT-06: a valid supported tag still passes")
+assert_eq(reason_valid, "private_lobby_allowed", "AUDIT-06: the valid-tag reason is unchanged")
+
+-- AUDIT-18: the no-mods identifier is matched, not matched as a substring.
+assert_eq(SizeMath.session_tag_blocks_mods("SearchTag_37"), true,
+    "AUDIT-18: the exact SearchTag_37 is blocked")
+assert_eq(SizeMath.session_tag_blocks_mods("SearchTag_370"), false,
+    "AUDIT-18: SearchTag_370 is a different identifier and is not blocked")
+assert_eq(SizeMath.session_tag_blocks_mods("SearchTag_36,SearchTag_37"), true,
+    "AUDIT-18: a list containing the exact tag is blocked")
+assert_eq(SizeMath.session_tag_blocks_mods("SearchTag_36"), false,
+    "AUDIT-18: an unrelated tag is allowed")
+assert_eq(SizeMath.session_tag_blocks_mods("SearchTag_37_SearchTag_5"), true,
+    "AUDIT-18: a concatenated no-mods identifier stays blocked (fail-closed)")
+local ok370, reason370 = policy_with_tag("SearchTag_370")
+assert_eq(ok370, true, "AUDIT-18: SearchTag_370 passes the policy")
+assert_eq(reason370, "private_lobby_allowed", "AUDIT-18: SearchTag_370 reason is private_lobby_allowed")
+local ok37, reason37 = policy_with_tag("SearchTag_37")
+assert_eq(ok37, false, "AUDIT-18: the exact SearchTag_37 is still blocked")
+assert_eq(reason37, "search_tag_37_no_mods", "AUDIT-18: the SearchTag_37 reason is preserved")
+
+-- AUDIT-13: one multiplier precision rule shared by Lua scoring and the native
+-- hook (which receives 4-decimal IPC values).
+local precision_cfg = {
+    enabled = true,
+    multiplier_mode = "linear",
+    min_multiplier = 0.1,
+    max_multiplier = 10.0,
+}
+assert_eq(SizeMath.quantize_multiplier(1.39999), 1.4,
+    "AUDIT-13: 1.39999 quantizes to the 4-decimal IPC value 1.4")
+assert_eq(SizeMath.quantize_multiplier(1.4), 1.4, "AUDIT-13: 1.4 is unchanged")
+assert_eq(SizeMath.quantize_multiplier(1.40001), 1.4,
+    "AUDIT-13: 1.40001 quantizes to the same 4-decimal IPC value 1.4")
+assert_eq(SizeMath.resolve_multiplier(1.39999, precision_cfg), 1.4,
+    "AUDIT-13: resolve_multiplier applies the shared precision rule")
+assert_eq(SizeMath.resolve_multiplier(1.40001, precision_cfg), 1.4,
+    "AUDIT-13: a value above the midpoint resolves to the same multiplier")
+-- Repeated awards: Lua and the native formula must agree exactly (45 at x1.4 = 63).
+local lua_pts_14, carry_14 = SizeMath.scale_points(45, SizeMath.resolve_multiplier(1.39999, precision_cfg), 0.0, "carry", 0)
+assert_eq(lua_pts_14, 63, "AUDIT-13: 45 points at the quantized x1.4 award 63 (not 62)")
+assert_near(carry_14, 0.0, 1e-9, "AUDIT-13: no residual carry at an exact multiplier")
+local lua_pts_exact, carry_exact = SizeMath.scale_points(45, 1.4, 0.0, "carry", 0)
+assert_eq(lua_pts_exact, lua_pts_14,
+    "AUDIT-13: the quantized and the exact x1.4 produce the same award")
+-- carry conservation over two awards still holds at the shared precision.
+local c1 = 0.0
+local a1, nc1 = SizeMath.scale_points(45, 0.5, c1, "carry", 0)
+local a2, nc2 = SizeMath.scale_points(45, 0.5, nc1, "carry", 0)
+assert_eq(a1 + a2, 45, "AUDIT-13: carry conservation is preserved (22 + 23 = 45)")
+assert_near(nc2, 0.0, 1e-6, "AUDIT-13: the carry settles to zero after two awards")
+
 print(string.format("SizeMath checks=%d failures=%d", checks, failures))
 if failures > 0 then os.exit(1) end

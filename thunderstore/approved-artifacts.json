@@ -1,0 +1,22 @@
+{
+    "schemaVersion":  1,
+    "purpose":  "Durable approved-artifact registry (audit finding 16). publish.ps1 stores the file name, byte size and SHA-256 of each explicitly approved Thunderstore ZIP per version so an approved artifact can never be silently replaced by a later same-version rebuild. Do not edit by hand; use thunderstore/publish.ps1 -Build -RecordArtifact after an explicit review.",
+    "artifacts":  {
+                      "1.1.3":  {
+                                    "version":  "1.1.3",
+                                    "file":  "goodteam-SizeScoreMod-1.1.3.zip",
+                                    "size":  96798,
+                                    "sha256":  "1fbda9ec8e096fa595013cad09e0d50f314c2c472a13b3f6bc8c9e96f57f008b",
+                                    "superseded":  true,
+                                    "superseded_note":  "The previously approved goodteam-SizeScoreMod-1.1.3.zip was 95748 bytes with SHA-256 e75e9a68d1e3786ee8429082376d7f4b6b8955ceed515730a5cc4a3dae4b33f5. A later -Build at v1.1.3 silently rebuilt the package from changed sources and overwrote that approved artifact. The approved bytes are NOT recoverable. The values recorded here describe the replacement artifact now on disk so it cannot be silently replaced again; this record is evidence, not an approval of the replacement bytes."
+                                },
+                      "1.1.4":  {
+                                    "version":  "1.1.4",
+                                    "file":  "goodteam-SizeScoreMod-1.1.4.zip",
+                                    "size":  103706,
+                                    "sha256":  "282b2439a70be0a3d844db4a97c5cd32902abc40d9becdd86c9178d7f19dfcfd",
+                                    "recorded_at_utc":  "2026-12-13T08:16:00Z",
+                                    "note":  "Seeded at audit time from the local artifact in thunderstore/build; it is the approved baseline for the current version. A later explicitly approved build must be recorded with -RecordArtifact."
+                                }
+                  }
+}

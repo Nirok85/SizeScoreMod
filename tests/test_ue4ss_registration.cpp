@@ -1,4 +1,4 @@
-// UE4SS registration tests (v1.1.3).
+// UE4SS registration tests (v1.1.4).
 //
 // The registration test hosts the SHIPPED production DLL in a fake UE4SS
 // environment. Since v1.1.3 every mod IPC file lives in the per-process runtime
@@ -26,6 +26,13 @@
 #include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
+
+// CROSS-FILE CONTRACT #1: the release version is the single macro defined by
+// native/build.bat. tests/run_tests.py reads it from there and passes it to this
+// harness, so a version bump cannot leave a stale copy behind in a test.
+#ifndef SIZESCORE_MOD_VERSION
+#error "SIZESCORE_MOD_VERSION must be defined by the build (tests/run_tests.py reads it from native/build.bat)."
+#endif
 
 struct FScriptArray {
     void* Data;
@@ -239,8 +246,8 @@ int wmain(int argc, wchar_t** argv) {
         require_stats_has(stats_buf, "param_sizes=-1,-1", "stats after registration");
         // CROSS-FILE CONTRACT v1.1.3 #1/#6: version, per-process identity and
         // the additive observability fields are reported by the shipped DLL.
-        require_stats_has(stats_buf, "version=1.1.3", "stats version=1.1.3");
-        require_stats_has(stats_buf, "entry_misses=", "stats entry_misses=");
+        require_stats_has(stats_buf, "version=" SIZESCORE_MOD_VERSION, "stats version=" SIZESCORE_MOD_VERSION);
+    require_stats_has(stats_buf, "entry_misses=", "stats entry_misses=");
         require_stats_has(stats_buf, "last_miss_status=", "stats last_miss_status=");
         require_stats_has(stats_buf, "roster_rows=", "stats roster_rows=");
         require_stats_value(stats_buf, "instance_id", token_hex,

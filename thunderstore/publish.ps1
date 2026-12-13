@@ -13,6 +13,14 @@
       -Build        Same local checks; keeps the validated ZIP in
                     thunderstore/build/ (this is the documented local build).
       -CheckAccount Account only (network): validates the token and team.
+      -RecordArtifact  LOCAL ONLY: explicitly approves (records the SHA-256 of) the
+                    ZIP already in thunderstore/build for the current version; it
+                    builds/keeps/uploads nothing. Combine with -Build to build,
+                    keep and approve in one run.
+      -ReplaceArtifact with -Build: required to replace an existing same-version
+                    ZIP whose bytes differ from the newly built one. The two
+                    SHA-256 values are always printed; without the switch nothing
+                    is overwritten.
 
     Security: the service-account token is NEVER placed on a command line by
     default. It is resolved in this order and only ever printed as "where it came
@@ -32,7 +40,29 @@
     template Scripts/config.lua is required; runtime/ diagnostics, local scripts,
     build byproducts and any other file cannot enter the ZIP. The final ZIP
     inventory is compared byte-for-byte against the whitelist and the tcli
-    manifest.json is validated before anything is uploaded.
+    manifest.json is validated before anything is uploaded. manifest.json identity
+    fields (namespace, name, version_number, dependencies) AND its description and
+    website_url values are compared with thunderstore.toml and a mismatch is
+    rejected before any upload.
+
+    Approved artifacts (finding 16): thunderstore/approved-artifacts.json is the
+    durable, per-version registry of approved package artifacts (file name, byte
+    size, SHA-256). It preserves the evidence of what was approved so a later
+    same-version rebuild cannot silently replace it:
+      * -Build never overwrites an existing same-version ZIP with different bytes
+        without the explicit -ReplaceArtifact switch; both SHA-256 values are
+        printed.
+      * After a successful build the kept ZIP hash is compared with the recorded
+        approved hash; a mismatch on a non-superseded record is a hard error and
+        requires -RecordArtifact to explicitly approve the new bytes.
+      * A superseded record (the approved v1.1.3 artifact that a local rebuild
+        overwrote; its bytes are NOT recoverable) is reported as evidence but does
+        not fail the run.
+      * -RecordArtifact records/updates the approved hash for the current version
+        after an operator explicitly approves a kept build. The default flow never
+        writes the registry. The default publish also refuses to upload a package
+        whose content differs from the recorded approved artifact unless the new
+        content was explicitly approved first.
 
     Freshness (finding 21): dll_sha256, source_sha256 and build_script_sha256 in
     Mod/SizeScoreMod/bin/SizeScoreHook.sha256 are compared against the raw DLL,
@@ -58,6 +88,9 @@
       .\thunderstore\publish.ps1 -Check              # verify locally, publish nothing
       .\thunderstore\publish.ps1 -Build              # local build, keep validated ZIP
       .\thunderstore\publish.ps1 -CheckAccount       # token/team check only
+      .\thunderstore\publish.ps1 -Build -ReplaceArtifact -RecordArtifact
+                                                     # explicit replace + approval
+      .\thunderstore\publish.ps1 -RecordArtifact     # approve the kept ZIP only
       .\thunderstore\publish.ps1                     # full publish
       .\thunderstore\publish.ps1 -PromptForToken     # ask for the token securely
 #>
@@ -67,7 +100,9 @@ param(
     [switch]$PromptForToken,
     [switch]$Check,
     [switch]$Build,
-    [switch]$CheckAccount
+    [switch]$CheckAccount,
+    [switch]$ReplaceArtifact,
+    [switch]$RecordArtifact
 )
 
 $ErrorActionPreference = 'Stop'
@@ -95,6 +130,8 @@ $script:PackageSupportFilePlan = @(
     @{ Relative = 'thunderstore\README.md'; Target = 'README.md' }
 )
 $script:BuildLockRelativePath = 'native\build\.sizescore-build.lock'
+$script:ApprovedArtifactsRelativePath = 'thunderstore\approved-artifacts.json'
+$script:ApprovedArtifactsSchemaVersion = 1
 $script:RequiredDependency = 'Thunderstore-MecchaChameleon_UE4SS'
 $script:NormalizationContract = 'strip leading U+FEFF, CRLF/CR -> LF, UTF-8 without BOM, SHA-256 lowercase hex'
 
@@ -213,6 +250,377 @@ function ConvertTo-TomlQuotedString {
     if ($null -eq $Value) { throw 'Internal error: TOML string value is null.' }
     if ($Value -match '[\r\n]') { throw ('TOML value contains a newline: ' + $Value) }
     return ('"' + $Value.Replace('\', '\\').Replace('"', '\"') + '"')
+}
+
+# ---------------------------------------------------------------------------
+# Finding 16: durable approved-artifact registry. An approved ZIP is recorded by
+# file name, byte size and SHA-256 per version so a later same-version rebuild can
+# never silently replace it. The registry is the durable evidence; the ZIPs in
+# thunderstore/build are the artifacts it protects. The registry file is written
+# only by -RecordArtifact (explicit operator approval); every other mode reads it.
+# ---------------------------------------------------------------------------
+function Get-PackageArtifactFileName {
+    param([pscustomobject]$Package)
+    return ($Package.Namespace + '-' + $Package.Name + '-' + $Package.Version + '.zip')
+}
+
+function Get-PackageArtifactPath {
+    param([pscustomobject]$Package)
+    return (Join-Path (Join-Path $Package.RepoRoot 'thunderstore\build') (Get-PackageArtifactFileName -Package $Package))
+}
+
+function Get-PackageArtifactIdentity {
+    param([string]$Path)
+    $item = Get-Item -LiteralPath $Path
+    return [pscustomobject]@{
+        FileName = $item.Name
+        Size = [long]$item.Length
+        Sha256 = (Get-RawFileSha256 -Path $Path)
+    }
+}
+
+function New-EmptyApprovedArtifactsRegistry {
+    return [pscustomobject]@{
+        schemaVersion = $script:ApprovedArtifactsSchemaVersion
+        artifacts = [pscustomobject]@{}
+    }
+}
+
+function Read-ApprovedArtifactsRegistry {
+    param([string]$RepoRoot)
+    $path = Join-Path $RepoRoot $script:ApprovedArtifactsRelativePath
+    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+        return (New-EmptyApprovedArtifactsRegistry)
+    }
+    $text = Get-NormalizedTextFile -Path $path
+    try {
+        $parsed = $text | ConvertFrom-Json
+    } catch {
+        throw ("Approved-artifact registry '" + $path + "' is not valid JSON: " + $_.Exception.Message)
+    }
+    if ($null -eq $parsed -or $null -eq $parsed.PSObject.Properties['schemaVersion']) {
+        throw ("Approved-artifact registry '" + $path + "' has no schemaVersion field.")
+    }
+    if ([int]$parsed.schemaVersion -ne $script:ApprovedArtifactsSchemaVersion) {
+        throw ("Approved-artifact registry '" + $path + "' schemaVersion='" + [string]$parsed.schemaVersion + "' is not the supported " + $script:ApprovedArtifactsSchemaVersion + ".")
+    }
+    if ($null -eq $parsed.PSObject.Properties['artifacts'] -or $null -eq $parsed.artifacts) {
+        throw ("Approved-artifact registry '" + $path + "' has no artifacts table.")
+    }
+    foreach ($property in $parsed.artifacts.PSObject.Properties) {
+        $record = $property.Value
+        foreach ($field in @('version', 'file', 'size', 'sha256')) {
+            if ($null -eq $record.PSObject.Properties[$field]) {
+                throw ("Approved-artifact registry '" + $path + "', version '" + $property.Name + "', has no '" + $field + "' field.")
+            }
+        }
+        if ([string]$record.version -ne $property.Name) {
+            throw ("Approved-artifact registry '" + $path + "': record '" + $property.Name + "' declares version='" + [string]$record.version + "'.")
+        }
+        if ([string]::IsNullOrWhiteSpace([string]$record.file)) {
+            throw ("Approved-artifact registry '" + $path + "', version '" + $property.Name + "': file is empty.")
+        }
+        if (([string]$record.size) -notmatch '^[0-9]+$' -or [long]$record.size -le 0) {
+            throw ("Approved-artifact registry '" + $path + "', version '" + $property.Name + "': size='" + [string]$record.size + "' is not a positive byte count.")
+        }
+        $record.size = [long]$record.size
+        $hash = ([string]$record.sha256).ToLowerInvariant()
+        if ($hash -notmatch '^[0-9a-f]{64}$') {
+            throw ("Approved-artifact registry '" + $path + "', version '" + $property.Name + "': sha256='" + [string]$record.sha256 + "' is not a SHA-256 hex digest.")
+        }
+        $record.sha256 = $hash
+    }
+    return $parsed
+}
+
+function Get-ApprovedArtifactRecord {
+    param(
+        [pscustomobject]$Registry,
+        [string]$Version
+    )
+    if ($null -eq $Registry) { return $null }
+    $property = $Registry.artifacts.PSObject.Properties[$Version]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+function Test-ApprovedArtifactSuperseded {
+    param($Record)
+    if ($null -eq $Record) { return $false }
+    if ($null -eq $Record.PSObject.Properties['superseded']) { return $false }
+    return [bool]$Record.superseded
+}
+
+function Get-ApprovedArtifactSupersededNote {
+    param($Record)
+    if ($null -eq $Record) { return '' }
+    if ($null -eq $Record.PSObject.Properties['superseded_note']) { return '' }
+    return [string]$Record.superseded_note
+}
+
+function Set-ApprovedArtifactRecord {
+    param(
+        [pscustomobject]$Registry,
+        [string]$Version,
+        [string]$File,
+        [long]$Size,
+        [string]$Sha256
+    )
+    $existing = Get-ApprovedArtifactRecord -Registry $Registry -Version $Version
+    $record = [ordered]@{
+        version = $Version
+        file = $File
+        size = $Size
+        sha256 = $Sha256.ToLowerInvariant()
+        recorded_at_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    }
+    if ($null -ne $existing) {
+        # Preserve the superseded evidence and notes: re-recording a version must
+        # not erase why the previous approved bytes were lost.
+        foreach ($field in @('superseded', 'superseded_note', 'note')) {
+            if ($null -ne $existing.PSObject.Properties[$field]) {
+                $record[$field] = $existing.$field
+            }
+        }
+    }
+    $Registry.artifacts | Add-Member -NotePropertyName $Version -NotePropertyValue ([pscustomobject]$record) -Force
+}
+
+function Write-ApprovedArtifactsRegistry {
+    param(
+        [string]$RepoRoot,
+        [pscustomobject]$Registry
+    )
+    $path = Join-Path $RepoRoot $script:ApprovedArtifactsRelativePath
+    $directory = Split-Path -Parent $path
+    if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+        New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    }
+    $json = ($Registry | ConvertTo-Json -Depth 10) -replace '\r\n?', [string][char]10
+    if (-not $json.EndsWith("`n")) { $json += "`n" }
+    $temporaryPath = $path + '.tmp'
+    [IO.File]::WriteAllText($temporaryPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+    try {
+        # Write to a temporary file first so a crash cannot leave a half-written
+        # registry; then swap it in.
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            Remove-Item -LiteralPath $path -Force
+        }
+        [IO.File]::Move($temporaryPath, $path)
+    } finally {
+        if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) {
+            Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+    Write-Host ("Approved-artifact registry written: '" + $path + "'.")
+}
+
+# Verifies the durable artifact currently on disk against the recorded approved
+# identity. A non-superseded mismatch is a hard failure (the approved bytes were
+# replaced or corrupted); a superseded record is reported as evidence only.
+function Assert-ApprovedArtifactIntegrity {
+    param(
+        [pscustomobject]$Package,
+        [string]$ArtifactPath,
+        [string]$Context
+    )
+    $registry = Read-ApprovedArtifactsRegistry -RepoRoot $Package.RepoRoot
+    $record = Get-ApprovedArtifactRecord -Registry $registry -Version $Package.Version
+    if ($null -eq $record) {
+        Write-Host ("Approved-artifact registry (" + $Context + "): no record for version " + $Package.Version + " yet; '" + [IO.Path]::GetFileName($ArtifactPath) + "' is not an approved artifact (use -Build -RecordArtifact to approve one).")
+        return
+    }
+    $recordedHash = ([string]$record.sha256).ToLowerInvariant()
+    $recordedSize = [long]$record.size
+    if (-not (Test-Path -LiteralPath $ArtifactPath -PathType Leaf)) {
+        if (Test-ApprovedArtifactSuperseded -Record $record) {
+            Write-Host ("NOTE: the approved-artifact record for version " + $Package.Version + " is marked SUPERSEDED: " + (Get-ApprovedArtifactSupersededNote -Record $record) + " The approved bytes are not on disk, so there is nothing to verify; this is reported as evidence, not a failure.")
+        } else {
+            Write-Host ("NOTE: the recorded approved artifact for version " + $Package.Version + " (sha256=" + $recordedHash + ", size=" + $recordedSize + " bytes) is not present at '" + $ArtifactPath + "'; nothing to verify against the registry (the recorded bytes are not on disk).")
+        }
+        return
+    }
+    $actual = Get-PackageArtifactIdentity -Path $ArtifactPath
+    if ($actual.Sha256 -eq $recordedHash -and $actual.Size -eq $recordedSize) {
+        Write-Host ("Approved artifact verified (" + $Context + "): '" + $actual.FileName + "' size=" + $actual.Size + " bytes sha256=" + $actual.Sha256 + " matches the recorded approved artifact for version " + $Package.Version + ".")
+        return
+    }
+    if (Test-ApprovedArtifactSuperseded -Record $record) {
+        Write-Host ("NOTE: the approved-artifact record for version " + $Package.Version + " is SUPERSEDED (recorded sha256=" + $recordedHash + " size=" + $recordedSize + " bytes; local artifact sha256=" + $actual.Sha256 + " size=" + $actual.Size + " bytes). " + (Get-ApprovedArtifactSupersededNote -Record $record) + " The run continues; these bytes are evidence, not an approval.")
+        return
+    }
+    throw ("Artifact integrity failure (" + $Context + "): '" + $ArtifactPath + "' does not match the recorded approved artifact for version " + $Package.Version + " (recorded sha256=" + $recordedHash + " size=" + $recordedSize + " bytes; actual sha256=" + $actual.Sha256 + " size=" + $actual.Size + " bytes). The approved bytes were replaced or corrupted; do not publish them. Restore the approved ZIP, or after an explicit review re-approve the current bytes with -RecordArtifact.")
+}
+
+# Finding 16 requirement 2: never overwrite an existing same-version artifact
+# with different bytes without the explicit -ReplaceArtifact switch. Both hashes
+# are always named so the operator can compare them.
+function Assert-ArtifactReplacementAllowed {
+    param(
+        [pscustomobject]$Package,
+        [string]$CandidateZipPath,
+        [bool]$AllowReplace
+    )
+    $destination = Get-PackageArtifactPath -Package $Package
+    if (-not (Test-Path -LiteralPath $destination -PathType Leaf)) {
+        return $destination
+    }
+    $existing = Get-PackageArtifactIdentity -Path $destination
+    $candidate = Get-PackageArtifactIdentity -Path $CandidateZipPath
+    if ($existing.Sha256 -eq $candidate.Sha256 -and $existing.Size -eq $candidate.Size) {
+        Write-Host ("The existing artifact '" + $existing.FileName + "' already has the bytes of the newly built ZIP (sha256=" + $existing.Sha256 + "); nothing will be replaced.")
+        return $destination
+    }
+    if (-not $AllowReplace) {
+        throw ("Refusing to overwrite the existing Thunderstore artifact for version " + $Package.Version + ": '" + $destination + "' currently has sha256=" + $existing.Sha256 + " size=" + $existing.Size + " bytes, while the newly built ZIP has sha256=" + $candidate.Sha256 + " size=" + $candidate.Size + " bytes. A same-version rebuild is a different artifact (tcli stamps ZIP entry times), so replacing an existing artifact requires the explicit -ReplaceArtifact switch. Nothing was overwritten.")
+    }
+    Write-Host ("Explicit -ReplaceArtifact: '" + $destination + "' sha256=" + $existing.Sha256 + " size=" + $existing.Size + " bytes will be replaced by the newly built sha256=" + $candidate.Sha256 + " size=" + $candidate.Size + " bytes.")
+    return $destination
+}
+
+# Finding 16 requirement 3: after a successful build, compare the built ZIP with
+# the recorded approved hash. A mismatch on a non-superseded record is a hard
+# error unless -RecordArtifact explicitly approves the new bytes in the same run.
+function Assert-BuiltArtifactMatchesRecord {
+    param(
+        [pscustomobject]$Package,
+        [string]$BuiltZipPath,
+        [bool]$ApproveNow
+    )
+    $registry = Read-ApprovedArtifactsRegistry -RepoRoot $Package.RepoRoot
+    $record = Get-ApprovedArtifactRecord -Registry $registry -Version $Package.Version
+    $identity = Get-PackageArtifactIdentity -Path $BuiltZipPath
+    if ($null -eq $record) {
+        Write-Host ("Built ZIP '" + $identity.FileName + "' sha256=" + $identity.Sha256 + " size=" + $identity.Size + " bytes: no approved-artifact record exists for version " + $Package.Version + "; the artifact is not approved yet.")
+        return $false
+    }
+    $recordedHash = ([string]$record.sha256).ToLowerInvariant()
+    $recordedSize = [long]$record.size
+    if ($identity.Sha256 -eq $recordedHash -and $identity.Size -eq $recordedSize) {
+        Write-Host ("Built ZIP matches the recorded approved artifact for version " + $Package.Version + " exactly (sha256=" + $identity.Sha256 + ").")
+        return $false
+    }
+    if (Test-ApprovedArtifactSuperseded -Record $record) {
+        Write-Host ("NOTE: the approved-artifact record for version " + $Package.Version + " is SUPERSEDED (recorded sha256=" + $recordedHash + " size=" + $recordedSize + " bytes; built sha256=" + $identity.Sha256 + " size=" + $identity.Size + " bytes). " + (Get-ApprovedArtifactSupersededNote -Record $record) + " The run continues; use -RecordArtifact after an explicit review to record the new bytes.")
+        return $false
+    }
+    if ($ApproveNow) {
+        Write-Host ("Explicit -RecordArtifact approval: the newly built ZIP (sha256=" + $identity.Sha256 + " size=" + $identity.Size + " bytes) differs from the previously recorded approved artifact for version " + $Package.Version + " (sha256=" + $recordedHash + " size=" + $recordedSize + " bytes); the record will be updated to the new bytes after the artifact is kept.")
+        return $true
+    }
+    throw ("Hash mismatch: the built ZIP does not match the recorded approved artifact for version " + $Package.Version + " (built sha256=" + $identity.Sha256 + " size=" + $identity.Size + " bytes; recorded approved sha256=" + $recordedHash + " size=" + $recordedSize + " bytes). tcli stamps ZIP entry times, so a rebuild is not byte-identical to the approved artifact; keeping or publishing different bytes silently is exactly what finding 16 forbids. Re-run with -RecordArtifact to explicitly approve the new build (and -ReplaceArtifact when it replaces the artifact already in thunderstore/build), or restore the approved artifact.")
+}
+
+# Deterministic content fingerprint of a ZIP: entry names plus per-entry
+# SHA-256. ZIP entry timestamps are excluded, so two tcli builds of the same
+# package have the same content digest even though the ZIP bytes differ.
+function Get-ZipContentDigest {
+    param([string]$ZipPath)
+    if (-not ('System.IO.Compression.ZipFile' -as [type])) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+    }
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        $lines = New-Object System.Collections.Generic.List[string]
+        foreach ($entry in ($archive.Entries | Sort-Object -Property FullName -CaseSensitive)) {
+            $bytes = Get-ZipEntryBytes -Archive $archive -EntryName $entry.FullName
+            $lines.Add($entry.FullName + '=' + (Get-BytesSha256 -Bytes $bytes) + '=' + $bytes.Length)
+        }
+        $text = ($lines -join "`n")
+        return [pscustomobject]@{
+            Digest = (Get-BytesSha256 -Bytes ([Text.Encoding]::UTF8.GetBytes($text)))
+            Text = $text
+        }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+# Finding 16 (upload path): a non-superseded approved artifact is the content
+# authority. Refuse to upload a freshly built ZIP whose package content differs,
+# because that would silently publish different content than the approved package.
+function Assert-PublishContentMatchesApprovedArtifact {
+    param(
+        [pscustomobject]$Package,
+        [string]$BuiltZipPath
+    )
+    $registry = Read-ApprovedArtifactsRegistry -RepoRoot $Package.RepoRoot
+    $record = Get-ApprovedArtifactRecord -Registry $registry -Version $Package.Version
+    if ($null -eq $record) {
+        Write-Host ("Approved-artifact registry (publish): no record for version " + $Package.Version + "; publishing the freshly built, validated ZIP is the normal flow for a new version.")
+        return
+    }
+    if (Test-ApprovedArtifactSuperseded -Record $record) {
+        Write-Host ("NOTE: the approved-artifact record for version " + $Package.Version + " is marked SUPERSEDED, so no content comparison with lost approved bytes is possible; the freshly built ZIP is validated against the release whitelist only. " + (Get-ApprovedArtifactSupersededNote -Record $record))
+        return
+    }
+    $approvedPath = Get-PackageArtifactPath -Package $Package
+    if (-not (Test-Path -LiteralPath $approvedPath -PathType Leaf)) {
+        throw ("Refusing to upload: a non-superseded approved-artifact record exists for version " + $Package.Version + " (sha256=" + ([string]$record.sha256).ToLowerInvariant() + "), but the artifact '" + $approvedPath + "' is missing, so the freshly built ZIP cannot be compared with the approved bytes. Restore the approved artifact, or explicitly re-approve the current content with -Build -RecordArtifact (and -ReplaceArtifact when replacing).")
+    }
+    $approvedIdentity = Get-PackageArtifactIdentity -Path $approvedPath
+    $recordedHash = ([string]$record.sha256).ToLowerInvariant()
+    $recordedSize = [long]$record.size
+    if ($approvedIdentity.Sha256 -ne $recordedHash -or $approvedIdentity.Size -ne $recordedSize) {
+        throw ("Refusing to upload: the artifact '" + $approvedPath + "' does not match its recorded approved identity (recorded sha256=" + $recordedHash + " size=" + $recordedSize + " bytes; actual sha256=" + $approvedIdentity.Sha256 + " size=" + $approvedIdentity.Size + " bytes). Investigate the artifact before publishing.")
+    }
+    $built = Get-ZipContentDigest -ZipPath $BuiltZipPath
+    $approved = Get-ZipContentDigest -ZipPath $approvedPath
+    if ($built.Digest -eq $approved.Digest) {
+        Write-Host ("Publish content verified: the freshly built ZIP has the same package content as the recorded approved artifact for version " + $Package.Version + " (content sha256=" + $built.Digest + "; the ZIP bytes differ only because tcli stamps entry times).")
+        return
+    }
+    $builtIdentity = Get-PackageArtifactIdentity -Path $BuiltZipPath
+    throw ("Refusing to upload: the freshly built ZIP does not match the recorded approved artifact for version " + $Package.Version + " (built content sha256=" + $built.Digest + ", approved content sha256=" + $approved.Digest + ", built ZIP sha256=" + $builtIdentity.Sha256 + ", approved ZIP sha256=" + $recordedHash + "). The package content changed since the approved artifact was recorded, so uploading would silently publish different content than the approved package (finding 16). Explicitly approve the new content with -Build -ReplaceArtifact -RecordArtifact, or bump the version.")
+}
+
+# Stage view used to validate an artifact that already exists in
+# thunderstore/build against the current release whitelist (-RecordArtifact).
+function New-PackageStageSnapshot {
+    param([pscustomobject]$Package)
+    $plan = Get-ReleasePackagePlan -Package $Package
+    $snapshot = @()
+    foreach ($item in $plan) {
+        if (-not (Test-Path -LiteralPath $item.Source -PathType Leaf)) {
+            throw ("Missing release file '" + $item.Source + "' required by the staged package whitelist.")
+        }
+        $snapshot += [pscustomobject]@{
+            Target = $item.Target
+            Source = $item.Source
+            Sha256 = (Get-RawFileSha256 -Path $item.Source)
+        }
+    }
+    return [pscustomobject]@{
+        Root = $Package.RepoRoot
+        TomlPath = $null
+        OutDir = $null
+        ZipPath = $null
+        Snapshot = $snapshot
+    }
+}
+
+# Finding 16 requirement 4: record (or update) the approved hash for the current
+# version after the operator explicitly approves the kept artifact. This mode
+# builds/uploads nothing and never changes or deletes a ZIP.
+function Invoke-RecordApprovedArtifact {
+    param([pscustomobject]$Package)
+    $artifactPath = Get-PackageArtifactPath -Package $Package
+    if (-not (Test-Path -LiteralPath $artifactPath -PathType Leaf)) {
+        throw ("No artifact to record at '" + $artifactPath + "'. Run .\thunderstore\publish.ps1 -Build first, inspect the validated ZIP, then re-run -RecordArtifact to approve it.")
+    }
+    Write-Host ("Validating '" + [IO.Path]::GetFileName($artifactPath) + "' against the current release whitelist before recording it as approved...")
+    $snapshot = New-PackageStageSnapshot -Package $Package
+    Assert-PackageZip -Package $Package -Stage $snapshot -ZipPath $artifactPath
+    $identity = Get-PackageArtifactIdentity -Path $artifactPath
+    $registry = Read-ApprovedArtifactsRegistry -RepoRoot $Package.RepoRoot
+    $existing = Get-ApprovedArtifactRecord -Registry $registry -Version $Package.Version
+    Set-ApprovedArtifactRecord -Registry $registry -Version $Package.Version -File $identity.FileName -Size $identity.Size -Sha256 $identity.Sha256
+    Write-ApprovedArtifactsRegistry -RepoRoot $Package.RepoRoot -Registry $registry
+    Write-Host ("APPROVED ARTIFACT RECORDED: version=" + $Package.Version + " file=" + $identity.FileName + " size=" + $identity.Size + " bytes sha256=" + $identity.Sha256 + ".")
+    if (Test-ApprovedArtifactSuperseded -Record $existing) {
+        Write-Host ("NOTE: version " + $Package.Version + " remains marked superseded; the superseded evidence note was preserved in the registry.")
+    }
+    Write-Host 'Record complete: no ZIP was built, changed or uploaded; the approved identity is stored in thunderstore/approved-artifacts.json.'
 }
 
 # ---------------------------------------------------------------------------
@@ -889,6 +1297,12 @@ function Assert-PackageZip {
         if ($manifest.version_number -ne $Package.Version) {
             throw ("Package ZIP manifest.json version_number='" + $manifest.version_number + "' does not match the release version '" + $Package.Version + "'.")
         }
+        if (-not [string]::Equals([string]$manifest.description, [string]$Package.Description, [System.StringComparison]::Ordinal)) {
+            throw ("Package ZIP manifest.json description does not match thunderstore.toml [package] description (ZIP='" + [string]$manifest.description + "', thunderstore.toml='" + [string]$Package.Description + "'). tcli must generate manifest.json from the package definition; a ZIP with a different description is not the package that was approved.")
+        }
+        if (-not [string]::Equals([string]$manifest.website_url, [string]$Package.WebsiteUrl, [System.StringComparison]::Ordinal)) {
+            throw ("Package ZIP manifest.json website_url does not match thunderstore.toml [package] websiteUrl (ZIP='" + [string]$manifest.website_url + "', thunderstore.toml='" + [string]$Package.WebsiteUrl + "'). The uploaded metadata must match the package definition.")
+        }
         $expectedDependencies = @($Package.Dependencies.Keys | ForEach-Object { $_ + '-' + $Package.Dependencies[$_] } | Sort-Object -CaseSensitive)
         $actualDependencies = @($manifest.dependencies | ForEach-Object { [string]$_ } | Sort-Object -CaseSensitive)
         if (($expectedDependencies -join "`n") -ne ($actualDependencies -join "`n")) {
@@ -1108,7 +1522,9 @@ function Invoke-ThunderstorePublish {
         [bool]$PromptForToken,
         [bool]$CheckOnly,
         [bool]$BuildOnly,
-        [bool]$AccountCheckOnly
+        [bool]$AccountCheckOnly,
+        [bool]$ReplaceApprovedArtifact,
+        [bool]$RecordApprovedArtifact
     )
 
     $ErrorActionPreference = 'Stop'
@@ -1127,6 +1543,10 @@ function Invoke-ThunderstorePublish {
     if ($modeCount -gt 1) {
         throw 'Choose at most one of -Check, -Build and -CheckAccount.'
     }
+    if ($RecordApprovedArtifact -and ($CheckOnly -or $AccountCheckOnly)) {
+        throw ('Cannot combine -RecordArtifact with -Check or -CheckAccount. Use -RecordArtifact on its own to approve the artifact already in thunderstore/build, or together with -Build to build, keep and approve the new artifact.')
+    }
+    $recordOnly = $RecordApprovedArtifact -and -not $BuildOnly
 
     $repoRoot = Split-Path -Parent $PublishScriptRoot
     $dotnetTools = Join-Path $env:USERPROFILE '.dotnet\tools'
@@ -1164,11 +1584,21 @@ function Invoke-ThunderstorePublish {
         Assert-NativeArtifactsFresh -RepoRoot $repoRoot
         Write-PackageTreeWarnings -RepoRoot $repoRoot
 
+        if ($recordOnly) {
+            # Finding 16: approve/record the durable ZIP only; no build, no upload,
+            # no token, no network. The artifact is re-validated against the current
+            # release whitelist before its hash becomes the approved identity.
+            Invoke-RecordApprovedArtifact -Package $package
+            return 0
+        }
+
         if ($CheckOnly) {
             Invoke-LocalPackageBuild -Package $package -OnValidated {
                 param($zipPath, $stage)
+                Assert-ApprovedArtifactIntegrity -Package $package -ArtifactPath (Get-PackageArtifactPath -Package $package) -Context 'Check'
                 Write-Host ("PACKAGE CHECK PASSED: " + [IO.Path]::GetFileName($zipPath) + " built from the release whitelist and validated; nothing was uploaded and no repository file was changed or deleted.")
             }
+            Write-Host 'Check mode verifies the recorded approved artifact in thunderstore/build by SHA-256; the freshly built ZIP is validated by content and is never kept or uploaded.'
             Write-Host 'Check complete: local package build, version set and native freshness are valid; the account step was not performed and nothing was published.'
             return 0
         }
@@ -1180,12 +1610,35 @@ function Invoke-ThunderstorePublish {
                 if (-not (Test-Path -LiteralPath $buildDir -PathType Container)) {
                     New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
                 }
-                $destination = Join-Path $buildDir ([IO.Path]::GetFileName($zipPath))
-                Copy-Item -LiteralPath $zipPath -Destination $destination -Force
-                if ((Get-RawFileSha256 -Path $destination) -ne (Get-RawFileSha256 -Path $zipPath)) {
-                    throw ("Could not copy the validated package ZIP to '" + $destination + "'.")
+                $destination = Get-PackageArtifactPath -Package $package
+                # Evidence first: an existing durable artifact must still match its
+                # recorded approved identity before any replacement is considered.
+                if (Test-Path -LiteralPath $destination -PathType Leaf) {
+                    Assert-ApprovedArtifactIntegrity -Package $package -ArtifactPath $destination -Context 'Build'
                 }
-                Write-Host ("PACKAGE BUILD PASSED: validated ZIP kept at '" + $destination + "'; nothing was uploaded.")
+                # Finding 16 requirement 3: a non-superseded recorded approved hash
+                # must match the newly built bytes unless -RecordArtifact approves.
+                Assert-BuiltArtifactMatchesRecord -Package $package -BuiltZipPath $zipPath -ApproveNow $RecordApprovedArtifact | Out-Null
+                # Finding 16 requirement 2: no silent same-version replacement.
+                $destination = Assert-ArtifactReplacementAllowed -Package $package -CandidateZipPath $zipPath -AllowReplace $ReplaceApprovedArtifact
+                Copy-Item -LiteralPath $zipPath -Destination $destination -Force
+                $kept = Get-PackageArtifactIdentity -Path $destination
+                $built = Get-PackageArtifactIdentity -Path $zipPath
+                if ($kept.Sha256 -ne $built.Sha256 -or $kept.Size -ne $built.Size) {
+                    throw ("Could not copy the validated package ZIP to '" + $destination + "' (built sha256=" + $built.Sha256 + ", kept sha256=" + $kept.Sha256 + ").")
+                }
+                Write-Host ("PACKAGE BUILD PASSED: validated ZIP kept at '" + $destination + "' (sha256=" + $kept.Sha256 + " size=" + $kept.Size + " bytes); nothing was uploaded.")
+                if ($RecordApprovedArtifact) {
+                    $registry = Read-ApprovedArtifactsRegistry -RepoRoot $repoRoot
+                    Set-ApprovedArtifactRecord -Registry $registry -Version $package.Version -File $kept.FileName -Size $kept.Size -Sha256 $kept.Sha256
+                    Write-ApprovedArtifactsRegistry -RepoRoot $repoRoot -Registry $registry
+                    Write-Host ("APPROVED ARTIFACT RECORDED: version=" + $package.Version + " file=" + $kept.FileName + " size=" + $kept.Size + " bytes sha256=" + $kept.Sha256 + " (explicit -RecordArtifact approval).")
+                } else {
+                    $registry = Read-ApprovedArtifactsRegistry -RepoRoot $repoRoot
+                    if ($null -eq (Get-ApprovedArtifactRecord -Registry $registry -Version $package.Version)) {
+                        Write-Host ("NOTE: no approved-artifact record exists for version " + $package.Version + " yet; run -Build -RecordArtifact (or -RecordArtifact) after inspecting this ZIP to approve it.")
+                    }
+                }
             }
             return 0
         }
@@ -1201,6 +1654,13 @@ function Invoke-ThunderstorePublish {
 
         Invoke-LocalPackageBuild -Package $package -OnValidated {
             param($zipPath, $stage)
+            # Finding 16: protect the recorded evidence and never silently upload
+            # package content that differs from the approved artifact.
+            $approvedArtifactPath = Get-PackageArtifactPath -Package $package
+            if (Test-Path -LiteralPath $approvedArtifactPath -PathType Leaf) {
+                Assert-ApprovedArtifactIntegrity -Package $package -ArtifactPath $approvedArtifactPath -Context 'Publish'
+            }
+            Assert-PublishContentMatchesApprovedArtifact -Package $package -BuiltZipPath $zipPath
             Invoke-TcliPublishFile -Package $package -ZipPath $zipPath -PublishToken $tokenInfo.Token -TokenOnArgv ($AllowTokenArgv -and -not [string]::IsNullOrWhiteSpace($ExplicitToken))
         }
         Write-Host ("Published: https://thunderstore.io/c/{0}/p/{1}/{2}/" -f $package.Communities[0], $package.Namespace, $package.Name)
@@ -1214,7 +1674,7 @@ function Invoke-ThunderstorePublish {
 if ($MyInvocation.InvocationName -ne '.') {
     $publishExitCode = 0
     try {
-        $publishExitCode = Invoke-ThunderstorePublish -ExplicitToken $Token -AllowTokenArgv ([bool]$AllowTokenArgv) -PromptForToken ([bool]$PromptForToken) -CheckOnly ([bool]$Check) -BuildOnly ([bool]$Build) -AccountCheckOnly ([bool]$CheckAccount)
+        $publishExitCode = Invoke-ThunderstorePublish -ExplicitToken $Token -AllowTokenArgv ([bool]$AllowTokenArgv) -PromptForToken ([bool]$PromptForToken) -CheckOnly ([bool]$Check) -BuildOnly ([bool]$Build) -AccountCheckOnly ([bool]$CheckAccount) -ReplaceApprovedArtifact ([bool]$ReplaceArtifact) -RecordApprovedArtifact ([bool]$RecordArtifact)
     } catch {
         Write-Host ("ERROR: " + $_.Exception.Message)
         $publishExitCode = 1

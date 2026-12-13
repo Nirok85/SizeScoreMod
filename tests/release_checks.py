@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 """Standalone release-invariant checks for SizeScoreMod.
 
-Proves the packaging / build / release contracts for audit findings 19, 20, 21,
-23, 29 and 33 against temporary repository copies:
+Proves the packaging / build / release contracts for audit findings 16, 19, 20,
+21, 23, 29 and 33 against temporary repository copies:
 
+  16  thunderstore/approved-artifacts.json records the approved ZIP identity per
+      version; a same-version rebuild with different bytes needs -ReplaceArtifact,
+      a built ZIP whose hash differs from a non-superseded record fails, a
+      superseded record is reported without failing the run, different versions
+      never collide, and -RecordArtifact records an explicitly approved hash
   19  the package is built from an explicit staged release whitelist only
       (template Scripts/config.lua included; runtime diagnostics, local Lua
       files and build byproducts excluded); the final ZIP inventory is exact
   20  -Check runs the real local package build and validates the resulting ZIP;
-      a missing icon fails; a disposable .pdb survives; nothing is uploaded
+      a missing icon fails; a disposable .pdb survives; nothing is uploaded;
+      manifest.json description and website_url must equal thunderstore.toml
   21  the publisher compares dll_sha256, normalized source_sha256, normalized
       build_script_sha256 AND both hash markers embedded in the DLL, so editing
       build.bat and only its manifest field (DLL unchanged) is rejected
@@ -65,6 +71,7 @@ SUPPORT_FILES = [
     ("thunderstore/icon.png", "icon.png"),
     ("thunderstore/README.md", "README.md"),
 ]
+APPROVED_REGISTRY_RELATIVE = "thunderstore/approved-artifacts.json"
 EXPECTED_ZIP_ENTRIES = sorted(
     ["mod/" + relative for relative in PAYLOAD_RELATIVE_PATHS]
     + ["icon.png", "README.md", "manifest.json"]
@@ -75,6 +82,7 @@ PROJECT_FILES = [
     "thunderstore/PUBLISHING.md",
     "thunderstore/README.md",
     "thunderstore/icon.png",
+    "thunderstore/approved-artifacts.json",
     "thunderstore.toml",
     "CHANGELOG.md",
     "tests/run_tests.py",
@@ -88,6 +96,7 @@ PROTECTED_FILES = [
     "native/build.bat",
     "thunderstore/publish.ps1",
     "thunderstore/PUBLISHING.md",
+    "thunderstore/approved-artifacts.json",
     "thunderstore.toml",
     "tests/release_checks.py",
 ]
@@ -108,6 +117,10 @@ REPO_COPY_IGNORE = shutil.ignore_patterns(
     "stage_*",
     "previous",
     "lock-holder-*",
+    # Host-specific approved-artifact evidence, like the kept ZIPs above: the
+    # finding-16 scenarios write their own registry so they do not inherit the
+    # developer's local approval state.
+    "approved-artifacts.json",
 )
 BOGUS_TOKEN = "release-checks-invalid-token-never-upload"
 
@@ -543,6 +556,101 @@ def template_config_is_distributable(text: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Finding 16/20 helpers: package metadata, artifact identity, registry fixtures.
+# ---------------------------------------------------------------------------
+def read_toml_package_value(repo: Path, key: str) -> str:
+    """Read one quoted scalar from thunderstore.toml (metadata under test)."""
+    text = normalize_text_bytes((repo / "thunderstore.toml").read_bytes()).decode("utf-8")
+    match = re.search(r'(?m)^\s*' + re.escape(key) + r'\s*=\s*"([^"]*)"', text)
+    if not match:
+        raise CheckFailure("thunderstore.toml has no quoted scalar '" + key + "'")
+    return match.group(1)
+
+
+def package_artifact_path(repo: Path) -> Path:
+    """Path of the durable package ZIP that publish.ps1 builds/keeps."""
+    namespace = read_toml_package_value(repo, "namespace")
+    name = read_toml_package_value(repo, "name")
+    version = read_toml_package_value(repo, "versionNumber")
+    return repo / "thunderstore" / "build" / (namespace + "-" + name + "-" + version + ".zip")
+
+
+def artifact_identity(path: Path) -> dict[str, object]:
+    return {"file": path.name, "size": path.stat().st_size, "sha256": sha256_file(path)}
+
+
+def approved_registry_path(repo: Path) -> Path:
+    return repo / APPROVED_REGISTRY_RELATIVE
+
+
+def write_approved_registry(repo: Path, artifacts: dict[str, dict]) -> Path:
+    path = approved_registry_path(repo)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"schemaVersion": 1, "artifacts": artifacts}
+    path.write_bytes((json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+    return path
+
+
+def read_approved_registry(repo: Path) -> dict:
+    path = approved_registry_path(repo)
+    return json.loads(normalize_text_bytes(path.read_bytes()).decode("utf-8"))
+
+
+def approved_record(version: str, artifact: Path, **overrides: object) -> dict:
+    record: dict[str, object] = {"version": version}
+    record.update(artifact_identity(artifact))
+    record.update(overrides)
+    return record
+
+
+def sha256_digests_in(text: str) -> list[str]:
+    return re.findall(r"\b[0-9a-f]{64}\b", text)
+
+
+def ps_literal(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
+def rewrite_zip_manifest(source: Path, destination: Path, mutate) -> None:
+    """Copy a ZIP, changing only the JSON inside manifest.json."""
+    with zipfile.ZipFile(source) as archive:
+        entries = [(info, archive.read(info.filename)) for info in archive.infolist()]
+    manifest = None
+    for info, data in entries:
+        if info.filename == "manifest.json":
+            manifest = json.loads(data.decode("utf-8"))
+    if manifest is None:
+        raise CheckFailure("ZIP " + str(source) + " has no manifest.json")
+    mutate(manifest)
+    with zipfile.ZipFile(destination, "w", zipfile.ZIP_DEFLATED) as archive:
+        for info, data in entries:
+            if info.filename == "manifest.json":
+                data = json.dumps(manifest, indent=2).encode("utf-8")
+            archive.writestr(info, data)
+
+
+def assert_package_zip_file(repo: Path, zip_path: Path) -> tuple[int, str]:
+    """Run publish.ps1's Assert-PackageZip against a ZIP; 0 accepted, 9 rejected."""
+    command = (
+        "$ErrorActionPreference='Stop'; "
+        ". " + ps_literal(str(repo / "thunderstore" / "publish.ps1")) + "; "
+        "$p = Read-PackageToml -RepoRoot " + ps_literal(str(repo)) + "; "
+        "$plan = Get-ReleasePackagePlan -Package $p; "
+        "$snap = @(); "
+        "foreach ($item in $plan) { "
+        "$snap += [pscustomobject]@{ Target = $item.Target; Source = $item.Source; "
+        "Sha256 = (Get-RawFileSha256 -Path $item.Source) } }; "
+        "$stage = [pscustomobject]@{ Root = " + ps_literal(str(repo))
+        + "; TomlPath = $null; OutDir = $null; ZipPath = $null; Snapshot = $snap }; "
+        "try { Assert-PackageZip -Package $p -Stage $stage -ZipPath "
+        + ps_literal(str(zip_path)) + "; Write-Host 'ZIP-ACCEPTED'; exit 0 } "
+        "catch { Write-Host ('ZIP-REJECTED: ' + $_.Exception.Message); exit 9 }"
+    )
+    result = ps_command(command, timeout=120)
+    return result.returncode, combined_output(result)
+
+
+# ---------------------------------------------------------------------------
 # Publishing checks (findings 19/20/21/33 + publisher side of 29).
 # ---------------------------------------------------------------------------
 def run_publish_check(repo: Path, *args: str,
@@ -650,6 +758,56 @@ def check_structural_contract() -> None:
         "-CheckAccount",
     ):
         check("publish.ps1 defines/uses " + fragment, fragment in publish_text)
+
+    # Finding 16: the durable approved-artifact registry is committed and seeded.
+    for fragment in (
+        "-ReplaceArtifact",
+        "-RecordArtifact",
+        "approved-artifacts.json",
+        "Assert-ApprovedArtifactIntegrity",
+        "Assert-BuiltArtifactMatchesRecord",
+        "Assert-ArtifactReplacementAllowed",
+        "Assert-PublishContentMatchesApprovedArtifact",
+    ):
+        check("publish.ps1 implements finding 16 " + fragment, fragment in publish_text)
+
+    # Finding 20: ZIP manifest values are compared with the package definition.
+    check("publish.ps1 compares manifest description with thunderstore.toml",
+          "manifest.json description does not match thunderstore.toml" in publish_text)
+    check("publish.ps1 compares manifest website_url with thunderstore.toml",
+          "manifest.json website_url does not match thunderstore.toml" in publish_text)
+
+    registry_path = ROOT / APPROVED_REGISTRY_RELATIVE
+    check("approved-artifact registry exists", registry_path.is_file())
+    registry = None
+    if registry_path.is_file():
+        try:
+            registry = json.loads(normalize_text_bytes(registry_path.read_bytes()).decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            registry = None
+    check("approved-artifact registry is valid JSON", isinstance(registry, dict))
+    artifacts = registry.get("artifacts") if isinstance(registry, dict) else None
+    check("approved-artifact registry has a schemaVersion and an artifacts table",
+          isinstance(registry, dict) and "schemaVersion" in registry and isinstance(artifacts, dict))
+    current_record = artifacts.get(build_version) if isinstance(artifacts, dict) else None
+    check("approved-artifact registry records the current release version", isinstance(current_record, dict))
+    for field in ("version", "file", "size", "sha256"):
+        check("current-version approved-artifact record stores " + field,
+              isinstance(current_record, dict) and field in current_record)
+    current_zip = package_artifact_path(ROOT)
+    check("the recorded approved hash matches the durable artifact in thunderstore/build",
+          isinstance(current_record, dict)
+          and current_zip.is_file()
+          and current_record.get("sha256") == sha256_file(current_zip)
+          and current_record.get("size") == current_zip.stat().st_size,
+          repr(current_record))
+    superseded_113 = artifacts.get("1.1.3") if isinstance(artifacts, dict) else None
+    check("the lost 1.1.3 approved artifact is recorded as superseded with its evidence note",
+          isinstance(superseded_113, dict)
+          and superseded_113.get("superseded") is True
+          and "e75e9a68d1e3786ee8429082376d7f4b6b8955ceed515730a5cc4a3dae4b33f5"
+          in str(superseded_113.get("superseded_note", "")),
+          repr(superseded_113))
 
     # build.bat implements staging, the lock and the documented test hook.
     build_text = normalize_text_bytes(build_bat_bytes).decode("utf-8")
@@ -1053,6 +1211,192 @@ def check_publisher_lock_overlap() -> None:
     check("publisher -Check passes once the lock is released", result.returncode == 0, combined_output(result))
 
 
+def check_manifest_value_comparison() -> None:
+    section("FINDING 20: MANIFEST DESCRIPTION AND WEBSITE_URL ARE COMPARED WITH THE PACKAGE DEFINITION")
+
+    repo = make_repo_copy("manifest_value_comparison")
+    rc, output = run_publish_check(repo, "-Build")
+    check("manifest-value fixture -Build succeeds", rc == 0, output)
+    artifact = package_artifact_path(repo)
+    check("manifest-value fixture produced the durable artifact ZIP", artifact.is_file(), str(artifact))
+
+    toml_description = read_toml_package_value(repo, "description")
+    toml_website = read_toml_package_value(repo, "websiteUrl")
+    with zipfile.ZipFile(artifact) as archive:
+        manifest = json.loads(archive.read("manifest.json").decode("utf-8"))
+    check("fixture manifest.json description equals thunderstore.toml",
+          manifest.get("description") == toml_description, repr(manifest.get("description")))
+    check("fixture manifest.json website_url equals thunderstore.toml",
+          manifest.get("website_url") == toml_website, repr(manifest.get("website_url")))
+
+    rc, output = assert_package_zip_file(repo, artifact)
+    check("a valid package still passes ZIP manifest validation",
+          rc == 0 and "ZIP-ACCEPTED" in output, output)
+
+    description_zip = WORK_DIR / "manifest_description_mismatch.zip"
+    rewrite_zip_manifest(
+        artifact, description_zip,
+        lambda value: value.__setitem__(
+            "description", "release-checks description that is not the package definition"),
+    )
+    rc, output = assert_package_zip_file(repo, description_zip)
+    check("a ZIP whose manifest description only was changed is rejected",
+          rc != 0 and "ZIP-REJECTED" in output, output)
+    check("description mismatch rejection names description", "description" in output, output)
+
+    website_zip = WORK_DIR / "manifest_website_url_mismatch.zip"
+    rewrite_zip_manifest(
+        artifact, website_zip,
+        lambda value: value.__setitem__(
+            "website_url", "https://example.invalid/release-checks-not-the-package-website"),
+    )
+    rc, output = assert_package_zip_file(repo, website_zip)
+    check("a ZIP whose manifest website_url only was changed is rejected",
+          rc != 0 and "ZIP-REJECTED" in output, output)
+    check("website_url mismatch rejection names website_url", "website_url" in output, output)
+
+
+def check_approved_artifact_integrity() -> None:
+    section("FINDING 16: APPROVED-ARTIFACT REGISTRY, REPLACE GATE AND EXPLICIT APPROVAL")
+
+    version = read_build_version(ROOT)
+
+    # (a) building/validating a version whose recorded approved hash differs fails
+    # with a hash-mismatch message naming both SHA-256 values.
+    repo = make_repo_copy("artifact_record_mismatch")
+    artifact = package_artifact_path(repo)
+    artifact.parent.mkdir(parents=True, exist_ok=True)
+    unapproved_bytes = b"release-checks unapproved same-version artifact bytes"
+    artifact.write_bytes(unapproved_bytes)
+    approved_bytes = b"release-checks recorded approved artifact bytes"
+    write_approved_registry(repo, {version: {
+        "version": version,
+        "file": artifact.name,
+        "size": len(approved_bytes),
+        "sha256": sha256_bytes(approved_bytes),
+    }})
+    rc, output = run_publish_check(repo, "-Check")
+    check("validating a version whose recorded approved hash differs fails", rc != 0, output)
+    check("recorded-hash mismatch failure names both SHA-256 digests",
+          sha256_bytes(approved_bytes) in output and sha256_bytes(unapproved_bytes) in output,
+          output)
+    check("recorded-hash mismatch is reported as an artifact integrity failure",
+          "integrity" in output.lower(), output)
+    rc, output = run_publish_check(repo, "-Build")
+    check("building a version whose existing artifact hash differs fails", rc != 0, output)
+    check("the failed build left the existing artifact bytes untouched",
+          artifact.read_bytes() == unapproved_bytes)
+
+    # (b) a same-version rebuild with different bytes needs -ReplaceArtifact, and a
+    # non-superseded recorded approved hash needs -RecordArtifact.
+    repo = make_repo_copy("artifact_replace_gate")
+    rc, output = run_publish_check(repo, "-Build")
+    artifact = package_artifact_path(repo)
+    check("the first -Build keeps the durable artifact", rc == 0 and artifact.is_file(), output)
+    first_hash = sha256_file(artifact)
+    check("the default -Build does not create the approved-artifact registry",
+          not approved_registry_path(repo).exists())
+    time.sleep(3)
+    rc, output = run_publish_check(repo, "-Build")
+    check("a same-version rebuild with different bytes is refused", rc != 0, output)
+    check("the replace refusal names the existing artifact hash", first_hash in output, output)
+    check("the replace refusal names the newly built artifact hash",
+          len(sha256_digests_in(output)) >= 2, output)
+    check("the replace refusal requires -ReplaceArtifact", "-ReplaceArtifact" in output, output)
+    check("the refused rebuild left the existing artifact untouched",
+          sha256_file(artifact) == first_hash)
+    time.sleep(3)
+    rc, output = run_publish_check(repo, "-Build", "-ReplaceArtifact")
+    check("an explicit -ReplaceArtifact allows the replacement", rc == 0, output)
+    second_hash = sha256_file(artifact)
+    check("the replaced artifact has different bytes", second_hash != first_hash)
+
+    rc, output = run_publish_check(repo, "-RecordArtifact")
+    check("standalone -RecordArtifact records the artifact already in thunderstore/build",
+          rc == 0, output)
+    check("-RecordArtifact creates the durable registry file", approved_registry_path(repo).is_file())
+    record = read_approved_registry(repo)["artifacts"].get(version)
+    check("the recorded entry stores version, file name, size and SHA-256",
+          record is not None
+          and record.get("version") == version
+          and record.get("file") == artifact.name
+          and record.get("size") == artifact.stat().st_size
+          and record.get("sha256") == second_hash,
+          repr(record))
+    time.sleep(3)
+    rc, output = run_publish_check(repo, "-Build", "-ReplaceArtifact")
+    check("replacing an approved artifact without re-approval fails", rc != 0, output)
+    check("the approval mismatch names the recorded approved hash", second_hash in output, output)
+    check("the approval mismatch requires -RecordArtifact", "-RecordArtifact" in output, output)
+    check("the failed replacement left the approved artifact untouched",
+          sha256_file(artifact) == second_hash)
+    time.sleep(3)
+    rc, output = run_publish_check(repo, "-Build", "-ReplaceArtifact", "-RecordArtifact")
+    check("an explicit replacement plus -RecordArtifact approval succeeds", rc == 0, output)
+    third_hash = sha256_file(artifact)
+    check("the explicitly approved replacement changed the artifact bytes",
+          third_hash != second_hash)
+    record = read_approved_registry(repo)["artifacts"].get(version)
+    check("the registry was updated to the newly approved bytes",
+          record is not None
+          and record.get("sha256") == third_hash
+          and record.get("size") == artifact.stat().st_size,
+          repr(record))
+
+    # -RecordArtifact is local-only and refuses to run without a kept artifact.
+    repo = make_repo_copy("artifact_record_without_artifact")
+    rc, output = run_publish_check(repo, "-RecordArtifact")
+    check("-RecordArtifact without a kept artifact fails", rc != 0, output)
+    check("-RecordArtifact explains that -Build must run first",
+          "No artifact to record" in output, output)
+    rc, output = run_publish_check(repo, "-Check", "-RecordArtifact")
+    check("-Check cannot be combined with -RecordArtifact", rc != 0, output)
+
+    # (c) a superseded record does not fail the run but is reported.
+    repo = make_repo_copy("artifact_superseded")
+    rc, output = run_publish_check(repo, "-Build")
+    artifact = package_artifact_path(repo)
+    check("superseded-record fixture built one artifact", rc == 0 and artifact.is_file(), output)
+    lost_hash = "e75e9a68d1e3786ee8429082376d7f4b6b8955ceed515730a5cc4a3dae4b33f5"
+    write_approved_registry(repo, {version: {
+        "version": version,
+        "file": artifact.name,
+        "size": 95748,
+        "sha256": lost_hash,
+        "superseded": True,
+        "superseded_note": "release-checks fixture: the approved bytes were overwritten by a same-version rebuild and are not recoverable.",
+    }})
+    registry_before = approved_registry_path(repo).read_bytes()
+    rc, output = run_publish_check(repo, "-Check")
+    check("a superseded approved-artifact record does not fail the run", rc == 0, output)
+    check("a superseded record is reported with its recorded hash",
+          "SUPERSEDED" in output and lost_hash in output, output)
+    check("-Check does not modify the approved-artifact registry",
+          approved_registry_path(repo).read_bytes() == registry_before)
+
+    # (d) different versions do not collide.
+    repo = make_repo_copy("artifact_different_versions")
+    rc, output = run_publish_check(repo, "-Build")
+    old_artifact = package_artifact_path(repo)
+    check("different-version fixture built the current version",
+          rc == 0 and old_artifact.is_file(), output)
+    old_hash = sha256_file(old_artifact)
+    write_approved_registry(repo, {version: approved_record(version, old_artifact)})
+    set_release_version(repo, "9.9.9")
+    synthesize_native_pair(repo)
+    rc, output = run_publish_check(repo, "-Build")
+    new_artifact = package_artifact_path(repo)
+    check("a different version builds even when the previous version is approved",
+          rc == 0, output)
+    check("different versions write to different artifact paths",
+          new_artifact != old_artifact and new_artifact.is_file() and old_artifact.is_file(),
+          "old=" + old_artifact.name + " new=" + new_artifact.name)
+    check("the approved artifact of the previous version is unchanged",
+          sha256_file(old_artifact) == old_hash)
+    check("the previous version's registry record is unchanged",
+          read_approved_registry(repo)["artifacts"].get(version, {}).get("sha256") == old_hash)
+
+
 # ---------------------------------------------------------------------------
 # native/build.bat checks (findings 23/29 + build side of 33).
 # ---------------------------------------------------------------------------
@@ -1212,7 +1556,7 @@ def check_build_contract(publisher_available: bool) -> None:
 # ---------------------------------------------------------------------------
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Standalone release-invariant checks for SizeScoreMod (findings 19/20/21/23/29/33)."
+        description="Standalone release-invariant checks for SizeScoreMod (findings 16/19/20/21/23/29/33)."
     )
     parser.add_argument(
         "--root",
@@ -1250,6 +1594,8 @@ def main(argv: list[str]) -> int:
             check_package_whitelist_build()
             check_publish_negative_cases()
             check_publisher_lock_overlap()
+            check_manifest_value_comparison()
+            check_approved_artifact_integrity()
         else:
             SKIPS.append("tcli not found")
         if cl_available:

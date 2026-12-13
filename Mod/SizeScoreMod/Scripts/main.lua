@@ -125,14 +125,28 @@ end
 -- to enabled defaults (the old behaviour turned a disabled mod back ON).
 local function read_user_config_file()
     local path = MOD_ROOT .. "\\Scripts\\config.lua"
-    local f = io.open(path, "r")
+    local f, open_err, open_errno = io.open(path, "r")
     if not f then
-        return nil, nil -- absent: no user overrides, not an error
+        -- AUDIT-02: a CONFIRMED absence is normal (defaults apply); any other open
+        -- failure is a hard error. The old code treated a permission/sharing/I-O
+        -- failure as "no user overrides" and then applied the built-in defaults,
+        -- which could silently replace a user's enabled=false with enabled=true.
+        -- Only errno 2 (ENOENT) - or an equivalent "no such file" message from a
+        -- minimal io implementation - proves absence.
+        local absent = (open_errno == 2)
+        if not absent and type(open_err) == "string" then
+            absent = (open_err:lower():find("no such file", 1, true) ~= nil)
+        end
+        if absent then
+            return nil, nil -- confirmed absent: no user overrides, not an error
+        end
+        return nil, string.format("config_unreadable: %s (errno=%s)",
+            tostring(open_err or "io.open returned no handle"), tostring(open_errno or "?"))
     end
     f:close()
     local ok_file, user = pcall(dofile, path)
     if not ok_file then
-        return nil, tostring(user)
+        return nil, "config_parse_failed: " .. tostring(user)
     end
     if type(user) ~= "table" then
         return nil, "config.lua did not return a table (got " .. type(user) .. ")"
@@ -299,6 +313,21 @@ local NATIVE_DEBUG_LOG_EVERY = 40           -- diagnostics only
 local HOTKEY_RETRY_MAX_DELAY_TICKS = 40     -- ~10 s cap, retried for the whole session
 -- AUDIT-36: bounded scheduler failure handling.
 local SCHEDULER_FAIL_DISARM_COUNT = 3
+-- AUDIT-11: sanity bound for GameState.PlayerArray. A PlayerArray longer than this
+-- is not a real lobby array; treating it as unreadable keeps the roster fail-closed
+-- instead of walking an arbitrary number of slots.
+local MAX_ROSTER_ENTRIES = 1024
+-- AUDIT-14: the native hook discards a whole frame when the PlayerStates/Points
+-- arrays are longer than MAX_ARRAY_ELEMENTS (SizeScoreHook.cpp). The degraded Lua
+-- fallback must apply the same limit.
+local MAX_FRAME_ENTRIES = 1024
+-- AUDIT-12: how long a previously valid body-variation snapshot is kept while the
+-- GameState arrays are still empty (late array population), ~10 s at the 250 ms tick.
+local VARIATION_EMPTY_GRACE_TICKS = 40
+-- AUDIT-09: mode-3 detached bodies take their size from PlayerState.CurrentBodyClass;
+-- the class identity is part of the roster signature so a size change is visible on
+-- the next tick instead of waiting for the periodic full scan.
+local MODE3_BODY_CLASS_PHASE = 2
 -- AUDIT-37: how many ticks of "active but no new target_matches" trigger the warning.
 -- CROSS-FILE CONTRACT v1.1.3: new native status tokens (per-process instance
 -- isolation, lease, status commit, roster readability). They are all explicitly
@@ -403,6 +432,18 @@ local State = {
         PendingMultGen = nil,
         PendingMultSinceTick = nil,
         MultStaleWarned = false,
+        -- AUDIT-01/03/04: last SENT generation is tracked separately from the last
+        -- ACKNOWLEDGED one. When a command is sent but its reply cannot be read, the
+        -- native side may already have accepted that generation; the next attempt must
+        -- therefore use a generation greater than the highest one we ever sent, and the
+        -- content signature must not suppress the retry.
+        LastSentConfigGen = 0,
+        LastSentConfigSig = nil,
+        LastSentMultGen = 0,
+        LastSentMultSig = nil,
+        PendingMultSig = nil,
+        ConfigAckUnknown = false,    -- a command was sent but no usable reply was read
+        MultAckUnknown = false,
         -- HIGH-2/HIGH-3/MED-6: a NON-latching block (foreign config, soft ABI
         -- disarmed, data quarantine) disables scaling for now but is cleared
         -- automatically as soon as the native side reports/re-acks a good state.
@@ -491,6 +532,10 @@ local State = {
     PolicyAllowed = false,
     PolicyReason = "initializing",
     LastPolicyLog = "",
+    -- AUDIT-19: the FINAL effective scoring state (switch + policy + native ack) is
+    -- logged separately from the preliminary session-policy verdict.
+    LastScoringStateLog = "",
+    EffectiveActive = false,
     SessionCache = { info = nil, tick = 0, players = -1, gs_addr = nil, phase = -1, mode = -1 },
     -- M3: the net mode is not reflected to Lua by this game build, so the offline
     -- branch also requires a STABLE absence of the session in a world where an
@@ -523,6 +568,11 @@ local State = {
     VariationSig = "",
     VariationRetryTick = -100,
     VariationLastIndexed = 0,
+    -- AUDIT-12: the GameState the size map belongs to, plus the last known-good
+    -- snapshot kept for a bounded interval when a later traversal is empty/partial.
+    VariationOwner = nil,
+    VariationGoodMap = nil,
+    VariationGoodTick = nil,
     -- AUDIT-27: hook availability bookkeeping.
     HookAssetSeen = {},
     -- AUDIT-35: hotkey registration state machine.
@@ -870,6 +920,25 @@ local function stats_identity_ok(st, path)
     return true
 end
 
+-- AUDIT-08: THE single freshness rule for every stats snapshot, whichever caller
+-- read it (command verification or background health polling). A snapshot is only
+-- acceptable when it carries a usable stats_seq that is strictly greater than the
+-- last accepted one; LastStatsSeq therefore never moves backwards, and a stale file
+-- of the same process can never re-apply old latches/acknowledgements.
+local function accept_stats_snapshot(st)
+    if type(st) ~= "table" then return nil, "no_snapshot" end
+    local seq = tonumber(st.stats_seq)
+    if seq == nil then return nil, "missing_stats_seq" end
+    local last = tonumber(State.Native.LastStatsSeq) or 0
+    if seq <= last then return nil, "stale_stats_seq" end
+    State.Native.LastStatsSeq = seq
+    return seq, nil
+end
+
+-- AUDIT-07: CmdWriteStats returns 0 to Lua on BOTH success and failure (the Lua C
+-- return value is a result count, not a status) and pcall only proves the call did
+-- not throw. The proof helper lives next to read_native_stats_status() below.
+
 -- CROSS-FILE CONTRACT v1.1.2 (#5): log any native status token we do not handle
 -- as a latch. Unknown tokens are explicitly non-fatal (never latch); known
 -- non-latching tokens are acknowledged once. May be called on every snapshot.
@@ -1036,6 +1105,32 @@ local function read_native_stats_status()
     return res, nil
 end
 
+-- AUDIT-07: CmdWriteStats returns 0 to Lua on BOTH success and failure (the Lua C
+-- return value is a result count, not a status) and pcall only proves the call did
+-- not throw. A lease refresh is therefore confirmed ONLY by observing stats.txt for
+-- THIS instance whose stats_seq advanced past the last accepted sequence.
+-- Returns (true, snapshot) or (false, reason).
+local function native_write_stats_proved()
+    if not native_write_stats() then
+        return false, "stats_write_call_failed"
+    end
+    local st, st_err = read_native_stats_status()
+    if not st then
+        return false, "stats_read_failed:" .. tostring(st_err)
+    end
+    if not stats_identity_ok(st, STATS_PATH) then
+        State.Native.InstanceReady = false
+        return false, "foreign_stats_instance"
+    end
+    local seq, seq_err = accept_stats_snapshot(st)
+    if not seq then
+        return false, seq_err
+    end
+    State.Native.HealthKnown = true
+    State.Native.InstanceReady = true
+    return true, st
+end
+
 -- M6: if the native side reports a data-only latch (restart_kind=data), try the
 -- in-process CmdReenable and return a refreshed snapshot. ABI latches are left
 -- alone (they genuinely need a game restart).
@@ -1045,9 +1140,13 @@ local function refresh_after_data_reenable(st, path)
     if not native_write_stats() then return st end
     local st2 = read_native_stats_status()
     if st2 and stats_identity_ok(st2, path or STATS_PATH) then
-        State.Native.LastStatsSeq = tonumber(st2.stats_seq) or State.Native.LastStatsSeq
-        absorb_native_stats(st2, true)
-        return st2
+        -- AUDIT-08: the refreshed snapshot must pass the SAME freshness rule before
+        -- it can mutate any state.
+        local seq = accept_stats_snapshot(st2)
+        if seq then
+            absorb_native_stats(st2, true)
+            return st2
+        end
     end
     return st
 end
@@ -1229,7 +1328,11 @@ local function native_lease_refresh(force)
         and (State.SyncTick - (State.Native.LeaseLastRefreshTick or -1000)) < NATIVE_LEASE_REFRESH_TICKS then
         return false
     end
-    if not native_write_stats() then return false end
+    -- AUDIT-07: pcall success is NOT proof of a write. Only a new stats_seq for this
+    -- instance confirms that the native side accepted the command and refreshed the
+    -- lease; otherwise the HUD would keep claiming ACTIVE after the lease expired.
+    local proved = native_write_stats_proved()
+    if not proved then return false end
     State.Native.LeaseLastRefreshTick = State.SyncTick
     -- AUDIT-15: a renewed lease with the acknowledged enabled=1 config+roster means
     -- the confirmed state is still in force (unchanged content keeps applying).
@@ -1961,12 +2064,29 @@ local function check_has_authority(gs)
     return ok and auth == true
 end
 
+-- AUDIT-05: ownership proof for an object that is supposed to belong to a world.
+-- During a transition a globally found object may still be the previous/other
+-- GameInstance's instance; comparing worlds is the only ownership evidence available
+-- from Lua without touching engine internals.
+local function object_in_world(obj, world_hex)
+    if not is_valid(obj) or world_hex == nil then return false end
+    local ok, w = pcall(function() return obj:GetWorld() end)
+    if not ok or not is_valid(w) then return false end
+    local hex = addr_hex(w)
+    return hex ~= nil and hex == world_hex
+end
+
 -- M1: resolve the live session subsystem from the current GameState/GameInstance
 -- instead of trusting FindFirstOf (which can return a CDO or an object belonging
 -- to another GameInstance). Re-resolved on every session-cache refresh.
 local function resolve_session_subsystem(gs)
     local sub = nil
+    local world_hex = nil
     if is_valid(gs) then
+        pcall(function()
+            local w = gs:GetWorld()
+            if is_valid(w) then world_hex = addr_hex(w) end
+        end)
         pcall(function()
             local sbl = StaticFindObject("/Script/Engine.Default__SubsystemBlueprintLibrary")
             local sub_cls = StaticFindObject("/Script/OnlineSubsystemBlueprints.OnlineSessionSubsystem")
@@ -1976,11 +2096,31 @@ local function resolve_session_subsystem(gs)
             end
         end)
     end
-    if not is_valid(sub) then
-        local fallback = FindFirstOf("OnlineSessionSubsystem")
-        if is_valid(fallback) then sub = fallback end
+    if is_valid(sub) then
+        -- The subsystem was resolved THROUGH this GameState, so it belongs to this
+        -- GameInstance by construction; when the world is readable, verify it anyway.
+        if world_hex == nil or object_in_world(sub, world_hex) then
+            return sub
+        end
+        log_once("session_subsystem_world_mismatch",
+            "WARNING: session subsystem resolved through the GameState lives in a different world; treating session policy as unverified (fail-closed).")
+        return nil
     end
-    return sub
+    -- AUDIT-05: a global search cannot prove WHICH GameInstance the object belongs to.
+    -- It used to be accepted unconditionally, so during a world transition a valid
+    -- object from another/previous world could supply this world's privacy and
+    -- no-mods policy. Accept it only when it is provably in the current world;
+    -- otherwise the session state is ambiguous and scaling must stay blocked.
+    local fallback = FindFirstOf("OnlineSessionSubsystem")
+    if is_valid(fallback) then
+        if object_in_world(fallback, world_hex) then
+            return fallback
+        end
+        log_once("session_subsystem_unowned",
+            "WARNING: OnlineSessionSubsystem was only found through a global search and cannot be proven to belong to the current world; treating session policy as unverified (fail-closed).")
+        return nil
+    end
+    return nil
 end
 
 -- C1/H2/M3/L26: read the session settings with BOTH supported shapes.
@@ -1999,9 +2139,17 @@ local function read_session_info(gs, pc)
         supports_mods = nil,
         net_mode = nil,
     }
-    if is_valid(gs) and gs.PlayerArray then
-        local ok_cnt, cnt = pcall(function() return gs.PlayerArray:GetArrayNum() end)
-        if ok_cnt and type(cnt) == "number" then
+    -- AUDIT-11: the PlayerArray property access must be inside the protected region
+    -- (a throwing getter used to escape here) and the count must be a finite integer
+    -- in range before it is treated as a player count.
+    if is_valid(gs) then
+        local ok_cnt, cnt = pcall(function()
+            local arr = gs.PlayerArray
+            if arr == nil then return nil end
+            return arr:GetArrayNum()
+        end)
+        if ok_cnt and type(cnt) == "number" and cnt == math.floor(cnt) and cnt >= 0
+            and cnt <= MAX_ROSTER_ENTRIES then
             info.player_count = cnt
         end
     end
@@ -2148,9 +2296,17 @@ end
 local function read_session_info_cached(gs, force, phase, mode, has_auth, pc)
     local gs_addr = addr_hex(gs)
     local player_count = nil
-    if is_valid(gs) and gs.PlayerArray then
-        local ok_n, n = pcall(function() return gs.PlayerArray:GetArrayNum() end)
-        if ok_n and type(n) == "number" then player_count = n end
+    -- AUDIT-11: the property access belongs INSIDE the protected region; a throwing
+    -- PlayerArray getter must not escape this cache helper.
+    if is_valid(gs) then
+        local ok_n, n = pcall(function()
+            local arr = gs.PlayerArray
+            if arr == nil then return nil end
+            return arr:GetArrayNum()
+        end)
+        if ok_n and type(n) == "number" and n == math.floor(n) and n >= 0 and n <= MAX_ROSTER_ENTRIES then
+            player_count = n
+        end
     end
     -- L26: clients have no authority, so the policy returns not_authority anyway;
     -- never inspect (or convert) session settings on a client.
@@ -2216,10 +2372,27 @@ end
 local function load_variations_from_gs(gs)
     if not is_valid(gs) then return false end
 
+    -- AUDIT-12: the snapshot belongs to ONE GameState. A new world drops the cached
+    -- map, the "last known good" recovery copy and the loaded flag immediately, so
+    -- another world's sizes can never survive a transition.
+    local gs_hex = addr_hex(gs) or "?"
+    if State.VariationOwner ~= gs_hex then
+        State.VariationOwner = gs_hex
+        State.ClassSizeMap = {}
+        State.ClassMetaCache = {}
+        State.VariationGoodMap = nil
+        State.VariationGoodTick = nil
+        State.VariationsLoaded = false
+        State.VariationSig = nil
+        State.VariationLastIndexed = 0
+    end
+
     local function array_len(arr)
         if not arr then return nil end
         local ok_n, n = pcall(function() return arr:GetArrayNum() end)
-        if not ok_n or type(n) ~= "number" then return nil end
+        if not ok_n or type(n) ~= "number" or n ~= math.floor(n) or n < 0 or n > MAX_ROSTER_ENTRIES then
+            return nil
+        end
         return n
     end
 
@@ -2238,10 +2411,15 @@ local function load_variations_from_gs(gs)
 
     local built = {}
     local count = 0
+    local ingest_errors = 0
     local function ingest(arr, len)
-        if len == nil then return end
+        if len == nil then
+            -- A missing/unreadable array is a partial traversal, not a valid empty one.
+            ingest_errors = ingest_errors + 1
+            return
+        end
         for i = 1, len do
-            pcall(function()
+            local ok_item = pcall(function()
                 local item = arr[i]
                 local cls = item.Class_2_122E65BB4F4033C2254DE1B1CBBC67DA
                 local txt = item.ShowText_5_121F4DEB4CBC58F3C3591CA00A436D2B
@@ -2259,6 +2437,7 @@ local function load_variations_from_gs(gs)
                     end
                 end
             end)
+            if not ok_item then ingest_errors = ingest_errors + 1 end
         end
     end
 
@@ -2267,22 +2446,53 @@ local function load_variations_from_gs(gs)
 
     State.VariationSig = sig
     State.VariationRetryTick = State.SyncTick
+
+    -- AUDIT-12: a traversal that raised an error (unreadable array, throwing item)
+    -- is FAILED/partial - it must never replace a previously valid snapshot, and it
+    -- must not claim to be loaded. Retry at the bounded rate.
+    if ingest_errors > 0 then
+        State.VariationLastIndexed = 0
+        log_once("variables_index_partial",
+            "WARNING: body-variation indexing failed partially (" .. tostring(ingest_errors) ..
+            " unreadable entries); keeping the last known-good size map and retrying (status.txt variables_indexed=" ..
+            tostring(State.VariablesIndexed or 0) .. ").")
+        return false
+    end
+
     State.VariationLastIndexed = count
-    State.VariablesIndexed = count
     if count > 0 then
         -- AUDIT-26: swap the per-GameState map as a snapshot and drop class metadata
         -- caches so every class re-resolves against the new world's data.
         State.ClassSizeMap = built
         State.ClassMetaCache = {}
         State.VariationsLoaded = true
+        State.VariablesIndexed = count
+        State.VariationGoodMap = built
+        State.VariationGoodTick = State.SyncTick
         dlog("Indexed " .. tostring(count) .. " body variations (snapshot swapped).")
         return true
     end
-    -- No rows yet: keep whatever map belongs to the current GameState (empty at a
-    -- fresh world) and keep retrying at the bounded rate.
-    if State.VariationLastIndexed == 0 then
-        State.ClassSizeMap = built
+
+    -- Complete traversal with zero rows. This is only trustworthy when no previous
+    -- good snapshot exists for this GameState, or when it is old enough that the
+    -- game has had ample time to populate the arrays (late-loading arrays are the
+    -- normal case, so the last known-good map is preserved for a bounded interval).
+    local good = State.VariationGoodMap
+    local good_tick = State.VariationGoodTick
+    local within_grace = good ~= nil and good_tick ~= nil
+        and (State.SyncTick - good_tick) <= VARIATION_EMPTY_GRACE_TICKS
+    if within_grace then
+        State.VariationLastIndexed = 0
+        log_once("variables_indexed_zero_pending",
+            "WARNING: body-variation arrays are still empty; keeping the last known-good size map for this world while retrying.")
+        return false
     end
+    -- Accept a genuinely empty map for this GameState.
+    State.ClassSizeMap = built
+    State.VariationGoodMap = nil
+    State.VariationGoodTick = nil
+    State.VariationsLoaded = false
+    State.VariablesIndexed = 0
     log_once("variables_indexed_zero",
         "WARNING: indexed 0 body variations from GameState (SurvivorVariations/MiniSurvivors empty or the Blueprint property names changed); sizes fall back to class-name/geometry parsing and multipliers may stay 1.0 (status.txt variables_indexed=0).")
     return false
@@ -2488,32 +2698,68 @@ local function refresh_survivors(gs, force, phase, mode, has_auth, pc, world)
         return true
     end
 
-    if is_valid(gs) and gs.PlayerArray then
-        local ok_arr = pcall(function()
+    -- AUDIT-11: read the property, the length and every entry inside ONE protected
+    -- operation. `gs.PlayerArray` used to be touched in the `if` CONDITION, so a
+    -- throwing getter escaped this pcall and aborted the whole sync_state (after three
+    -- such ticks the generic internal_error disarm replaced the recoverable
+    -- roster_unreadable path). The property type, the length type, its integrality and
+    -- its range are all validated before a single slot is touched.
+    -- AUDIT-10: a slot that yields a VALID object without a readable address is a
+    -- transient address failure, not a departed player. Publishing the shortened list
+    -- would be a partial authoritative roster (and produce missing_entry later), so
+    -- such a read is rejected and retried; a genuinely departed player is simply not
+    -- present in the array (or is an invalid object) and is removed normally.
+    local function read_player_roster()
+        local ps_map, pawn_map, pawn_hex_map, parts = {}, {}, {}, {}
+        local ok_read, read_err = pcall(function()
             local arr = gs.PlayerArray
+            if arr == nil then error("no PlayerArray") end
             local n = arr:GetArrayNum()
-            if type(n) ~= "number" then error("bad array length") end
-            active_ps_read = true
+            if type(n) ~= "number" or n ~= math.floor(n) or n < 0 or n > MAX_ROSTER_ENTRIES then
+                error("bad array length")
+            end
             for i = 1, n do
                 local ps = arr[i]
                 local ps_hex = addr_hex(ps)
                 if ps_hex then
-                    active_ps[ps_hex] = ps
+                    ps_map[ps_hex] = ps
                     local pawn = get_possessed_pawn(ps)
-                    active_pawns[ps_hex] = pawn
+                    pawn_map[ps_hex] = pawn
                     local pawn_hex = addr_hex(pawn)
-                    current_pawn_by_ps[ps_hex] = pawn_hex or "0"
-                    -- No pawn:GetClass() here: the roster signature must be cheap and must
-                    -- not touch a pawn that may be mid-respawn.
-                    table.insert(roster_parts, ps_hex .. ":" .. (pawn_hex or "0"))
+                    pawn_hex_map[ps_hex] = pawn_hex or "0"
+                    -- AUDIT-09: in mode 3 a detached survivor body keeps its size in
+                    -- PlayerState.CurrentBodyClass. The class identity must be part of
+                    -- the change signature, otherwise a body change with unchanged
+                    -- PlayerState/Pawn addresses stays invisible until the next full
+                    -- scan (SURVIVOR_GEOM_REFRESH_TICKS), delaying e.g. 45 -> 63.
+                    local body_id = "-"
+                    if mode == 3 and phase == MODE3_BODY_CLASS_PHASE then
+                        local body_size, body_name = get_selected_body_size(ps)
+                        if body_name then body_id = body_name end
+                        if body_size then body_id = body_id .. "@" .. tostring(body_size) end
+                    end
+                    parts[#parts + 1] = ps_hex .. ":" .. (pawn_hex or "0") .. ":" .. body_id
+                elseif is_valid(ps) then
+                    error("transient_playerstate_address")
                 end
             end
         end)
-        if not ok_arr then
-            active_ps = {}
-            active_ps_read = false
-            roster_parts = {}
-            current_pawn_by_ps = {}
+        return ok_read, ps_map, pawn_map, pawn_hex_map, parts, read_err
+    end
+
+    if is_valid(gs) then
+        local ok_read, ps_map, pawn_map, pawn_hex_map, parts, read_err = read_player_roster()
+        if not ok_read then
+            -- AUDIT-10: one bounded retry before declaring the roster unreadable.
+            dlog("roster read failed (" .. tostring(read_err) .. "); retrying once")
+            ok_read, ps_map, pawn_map, pawn_hex_map, parts = read_player_roster()
+        end
+        if ok_read then
+            active_ps_read = true
+            active_ps = ps_map
+            active_pawns = pawn_map
+            current_pawn_by_ps = pawn_hex_map
+            roster_parts = parts
         end
     end
 
@@ -2633,14 +2879,23 @@ local function apply_latched_native_state(st, path)
     -- it must not be converted into a terminal "restart the game" state.
     if State.Native.Revoked then
         if stats_identity_ok(st, path or STATS_PATH) then
-            State.Native.InstanceReady = true
-            absorb_native_stats(st, false)
+            -- AUDIT-08: even this diagnostics-only path may not absorb a stale file.
+            if accept_stats_snapshot(st) then
+                State.Native.InstanceReady = true
+                absorb_native_stats(st, false)
+            end
         end
         return false
     end
     if not stats_identity_ok(st, path or STATS_PATH) then
         log_once("foreign_stats_instance",
             "WARNING: stats.txt instance_id does not match this game instance; ignoring foreign/stale native state.")
+        return false
+    end
+    -- AUDIT-08: THE freshness rule runs before any snapshot mutates diagnostics,
+    -- latches, acknowledgements or the effective state on this background path too.
+    -- A stale same-instance file can therefore never move LastStatsSeq backwards.
+    if not accept_stats_snapshot(st) then
         return false
     end
     State.Native.HealthKnown = true
@@ -2736,32 +2991,20 @@ local function verify_native_sync(field_name, expected_val, kind, enabled_flag)
     if State.Native.Revoked then
         return false, "native_state_revoked"
     end
-    if not native_write_stats() then
-        return false, "stats_write_call_failed"
+    -- AUDIT-07/08: one call that (a) proves CmdWriteStats actually produced a new
+    -- stats.txt for THIS instance and (b) applies the single freshness rule.
+    local proved, proved_st = native_write_stats_proved()
+    if not proved then
+        if proved_st == "foreign_stats_instance" then
+            log_once("foreign_stats_instance",
+                "WARNING: stats.txt instance_id does not match this game instance; ignoring foreign/stale native ack.")
+        end
+        return false, proved_st
     end
     -- An accepted CmdWriteStats refreshes the native lease; record it so the
     -- keep-alive logic does not double-refresh.
     State.Native.LeaseLastRefreshTick = State.SyncTick
-    local st, st_err = read_native_stats_status()
-    if not st then
-        return false, "stats_read_failed:" .. tostring(st_err)
-    end
-    local seq = tonumber(st.stats_seq) or 0
-    if seq <= State.Native.LastStatsSeq then
-        return false, "stale_stats_seq"
-    end
-
-    -- L28/AUDIT-12: a stats ack from another game process is foreign/stale: ignore
-    -- it WITHOUT trusting or latching any of its health fields.
-    if not stats_identity_ok(st, STATS_PATH) then
-        log_once("foreign_stats_instance",
-            "WARNING: stats.txt instance_id does not match this game instance; ignoring foreign/stale native ack.")
-        State.Native.InstanceReady = false
-        return false, "foreign_stats_instance"
-    end
-
-    State.Native.LastStatsSeq = seq
-    State.Native.HealthKnown = true
+    local st = proved_st
     absorb_native_stats(st, true)
 
     -- M9/HIGH-3: native rejected our IPC file as belonging to another instance.
@@ -2896,6 +3139,21 @@ local function append_instance_id_line(lines)
     end
 end
 
+-- AUDIT-01/04: choose the generation for the next IPC payload.
+-- * The native side rejects DIFFERENT content that reuses a generation it already
+--   accepted, and accepts identical content again with the same generation.
+-- * When a command was written but its reply could not be read, the native side may
+--   already have accepted that generation, so the next attempt must be strictly
+--   greater than every generation we ever SENT - not only the acknowledged one.
+local function next_payload_gen(last_acked, last_sent, last_sent_sig, sig)
+    last_acked = tonumber(last_acked) or 0
+    last_sent = tonumber(last_sent) or 0
+    if last_sent_sig == sig and last_sent > last_acked then
+        return last_sent -- identical content: safe idempotent retry of the same gen
+    end
+    return math.max(last_acked, last_sent) + 1
+end
+
 local function push_native_config(enabled_flag)
     if not State.Native.Loaded then return end
     -- AUDIT-05: a revoked state is re-enabled only through recover_from_revoke()
@@ -2934,10 +3192,17 @@ local function push_native_config(enabled_flag)
     local rounding = tostring(Config.rounding or "carry")
     local min_pts = tonumber(Config.min_points) or 0
     local sig = table.concat({ hu_hex, ps_hex, pts_hex, tostring(enabled_flag), rounding, tostring(min_pts) }, "|")
-    if not disarm_forced and sig == State.LastConfigSig then return end
+    -- AUDIT-03/04: a command whose reply was unreadable, or a generation that was sent
+    -- but never acknowledged, is UNKNOWN state. The content signature must not suppress
+    -- the fresh handshake in that case (a quick disable -> enable used to be swallowed
+    -- here and the native side could stay disabled).
+    local config_unresolved = N.ConfigAckUnknown
+        or (tonumber(N.LastSentConfigGen) or 0) > (tonumber(N.ConfigGen) or 0)
+    if not disarm_forced and not config_unresolved and sig == State.LastConfigSig then return end
     if State.SyncTick < (N.ConfigRetryNext or 0) then return end
 
-    local cand_gen = N.ConfigGen + 1
+    -- AUDIT-04: never reuse a generation the native side may already have accepted.
+    local cand_gen = next_payload_gen(N.ConfigGen, N.LastSentConfigGen, N.LastSentConfigSig, sig)
     local lines = {
         "config_gen=" .. tostring(cand_gen),
         "hu_fn=" .. hu_hex,
@@ -2957,15 +3222,21 @@ local function push_native_config(enabled_flag)
     if not note_native_write_result(write_text_file(CONFIG_PATH, payload), enabled_flag, "config") then
         return
     end
+    -- The payload is on disk and the native side may poll it even if the command
+    -- below fails, so the sent generation is recorded BEFORE the command call.
+    N.LastSentConfigGen = cand_gen
+    N.LastSentConfigSig = sig
     local ok_cmd = pcall(N.Configure)
     if not ok_cmd then
         log("WARNING: Native CmdConfigure threw an error.")
+        N.ConfigAckUnknown = true
         note_sync_failure("config", "configure_error")
         return
     end
     local ok_ack, ack_err = verify_native_sync("config_gen", cand_gen, "config", enabled_flag)
     if ok_ack then
         N.ConfigGen = cand_gen
+        N.ConfigAckUnknown = false
         State.LastConfigSig = sig
         note_ack("config", enabled_flag, cand_gen)
         note_sync_success("config")
@@ -2975,6 +3246,7 @@ local function push_native_config(enabled_flag)
         end
         dlog("Pushed native config: " .. sig)
     else
+        N.ConfigAckUnknown = true
         note_sync_failure("config", ack_err)
     end
 end
@@ -3017,10 +3289,19 @@ local function push_native_multipliers(enabled_flag)
     -- M9: instance_id is part of the signed body (constant for this process).
     append_instance_id_line(payload_lines)
     local sig_body = table.concat(payload_lines, "\n") .. "\n"
-    if sig_body == State.LastMultSig then return end
+    -- AUDIT-01: while the latest desired roster generation is unresolved (sent but
+    -- not acknowledged, or the reply could not be read) the content signature must
+    -- NOT suppress the retry. The old dedup matched the last ACKED signature and
+    -- silently stopped retrying, so a roster acknowledged as B could keep scaling
+    -- after the user returned to A, until the stale timer disarmed the hook.
+    local mult_unresolved = N.MultAckUnknown or N.PendingMultGen ~= nil
+        or (tonumber(N.LastSentMultGen) or 0) > (tonumber(N.MultGen) or 0)
+    if not mult_unresolved and sig_body == State.LastMultSig then return end
     if State.SyncTick < (N.MultRetryNext or 0) then return end
 
-    local cand_gen = N.MultGen + 1
+    -- AUDIT-04: a generation the native side may already have accepted is never reused
+    -- for different content; identical content may retry the same generation.
+    local cand_gen = next_payload_gen(N.MultGen, N.LastSentMultGen, N.LastSentMultSig, sig_body)
     local full_lines = { "mult_gen=" .. tostring(cand_gen) }
     for _, l in ipairs(payload_lines) do
         table.insert(full_lines, l)
@@ -3031,12 +3312,19 @@ local function push_native_multipliers(enabled_flag)
     if not note_native_write_result(write_text_file(MULTIPLIERS_PATH, body), enabled_flag, "multipliers") then
         return
     end
+    -- Recorded before the command: the native side may poll the file even if the
+    -- command fails, so this generation counts as "possibly accepted" from now on.
+    N.LastSentMultGen = cand_gen
+    N.LastSentMultSig = sig_body
     local ok_cmd = pcall(N.SyncMultipliers)
     if not ok_cmd then
         log("WARNING: Native CmdSyncMultipliers threw an error.")
         -- The file was written but never applied: the native side may still be
-        -- scaling with the previous table (MED-16). Start the stale timer.
+        -- scaling with the previous table (MED-16). Start the stale timer and keep
+        -- the payload/generation open so the retry is not deduplicated away.
         N.PendingMultGen = cand_gen
+        N.PendingMultSig = sig_body
+        N.MultAckUnknown = true
         if N.PendingMultSinceTick == nil then
             N.PendingMultSinceTick = State.SyncTick
         end
@@ -3048,6 +3336,8 @@ local function push_native_multipliers(enabled_flag)
         N.MultGen = cand_gen
         N.LastAckedMultGen = cand_gen
         N.PendingMultGen = nil
+        N.PendingMultSig = nil
+        N.MultAckUnknown = false
         N.PendingMultSinceTick = nil
         State.LastMultSig = sig_body
         N.LastRosterRowsSent = #keys
@@ -3058,8 +3348,11 @@ local function push_native_multipliers(enabled_flag)
         note_sync_success("multipliers")
     else
         -- MED-16: the generation was written but the ack did not advance. Keep a
-        -- bounded timer so a permanently stale table is disarmed instead of scaled.
+        -- bounded timer so a permanently stale table is disarmed instead of scaled,
+        -- and keep the exact payload/generation pair so the retry resends THIS roster.
         N.PendingMultGen = cand_gen
+        N.PendingMultSig = sig_body
+        N.MultAckUnknown = true
         if N.PendingMultSinceTick == nil then
             N.PendingMultSinceTick = State.SyncTick
         end
@@ -3471,7 +3764,11 @@ local function sync_state(force)
     State.PolicyReason = reason
     if reason ~= State.LastPolicyLog then
         State.LastPolicyLog = reason
-        log("Policy state: allowed=" .. tostring(allowed) .. " reason=" .. tostring(reason))
+        -- AUDIT-19: this is the SESSION-POLICY verdict, evaluated before the roster and
+        -- native state are confirmed. It is labelled explicitly so a log reader cannot
+        -- mistake it for "scoring is active"; the authoritative line is logged below.
+        log("Session policy: allowed=" .. tostring(allowed) .. " reason=" .. tostring(reason) ..
+            " (preliminary; final scoring state follows the roster/native checks)")
     end
 
     local mode_valid = (mode == 0 or mode == 1 or mode == 3 or mode == 4)
@@ -3537,6 +3834,21 @@ local function sync_state(force)
         State.PolicyAllowed = false
         State.PolicyReason = reason
     end
+
+    -- AUDIT-19: one authoritative line separating the requested switch, the final
+    -- session/native permission and the EFFECTIVE scoring state. The preliminary
+    -- "Session policy" line above cannot claim activity on its own.
+    local scoring_state = effective_active and "active" or "inactive"
+    local scoring_line = string.format("switch=%s allowed=%s reason=%s scoring=%s",
+        State.RuntimeEnabled and "on" or "off",
+        allowed and "1" or "0",
+        tostring(reason),
+        scoring_state)
+    if scoring_line ~= State.LastScoringStateLog then
+        State.LastScoringStateLog = scoring_line
+        log("Scoring state: " .. scoring_line)
+    end
+    State.EffectiveActive = effective_active
 
     -- AUDIT-37: compare target_matches growth against the CURRENT world/round/
     -- match_epoch baseline (a lifetime counter once matched forever used to hide
@@ -3718,9 +4030,16 @@ local function register_degraded_post_hook()
         if type(pt_arr) ~= "table" and type(pt_arr) ~= "userdata" then return end
         local ok_n1, n1 = pcall(function() return ps_arr:GetArrayNum() end)
         local ok_n2, n2 = pcall(function() return pt_arr:GetArrayNum() end)
-        if not ok_n1 or not ok_n2 or type(n1) ~= "number" or type(n2) ~= "number" then return end
-        if n1 < 0 or n2 < 0 then return end
-        local n = math.min(n1, n2)
+        -- AUDIT-14: mirror the native frame validation exactly (SizeScoreHook.cpp
+        -- MAX_ARRAY_ELEMENTS). Mismatched lengths, non-integral/negative counts and
+        -- counts above the cap reject the WHOLE frame BEFORE any LookState mutation;
+        -- the old math.min() scaled just the shared prefix of a corrupt frame.
+        if not ok_n1 or not ok_n2 then return end
+        if type(n1) ~= "number" or type(n2) ~= "number" then return end
+        if n1 ~= math.floor(n1) or n2 ~= math.floor(n2) then return end
+        if n1 < 0 or n2 < 0 or n1 > MAX_FRAME_ENTRIES or n2 > MAX_FRAME_ENTRIES then return end
+        if n1 ~= n2 then return end
+        local n = n1
         local look = gs.LookState
         if not is_valid(look) then return end
 
@@ -3981,7 +4300,19 @@ register_controls = function()
         if sub == "toggle" then
             ExecuteInGameThread(function()
                 toggle_runtime()
-                reply("SizeScoreMod toggled: " .. (State.RuntimeEnabled and "enabled" or "disabled"))
+                -- AUDIT-19: the switch position is NOT the scoring state. Report the
+                -- requested toggle, the final policy reason and the confirmed score
+                -- state separately, so "enabled" can never imply scoring is running.
+                local desired = (State.Native.DesiredEnabled == 1)
+                local confirmed = desired and native_effective_enabled()
+                local detail = "reason=" .. tostring(State.PolicyReason or "unknown")
+                if desired and not confirmed then
+                    detail = detail .. ", pending native acknowledgement"
+                end
+                reply(string.format("SizeScoreMod switch=%s; scoring=%s (%s)",
+                    State.RuntimeEnabled and "on" or "off",
+                    confirmed and "active" or "inactive",
+                    detail))
             end)
             return true
         elseif sub == "reload" then
@@ -4014,7 +4345,12 @@ register_controls = function()
                 sync_safely(true)
                 if State.Native.Loaded and native_stats_traffic_allowed() then native_write_stats() end
                 local mode_lbl = current_mode_label()
-                reply(string.format("mode=%s allowed=%s (%s) round=%d restart_required=%s restart_kind=%s token=%s",
+                -- AUDIT-19: `switch` is the requested toggle, `scoring` is the final
+                -- confirmed state; `allowed` alone must not be read as "scoring active".
+                reply(string.format(
+                    "switch=%s scoring=%s mode=%s allowed=%s (%s) round=%d restart_required=%s restart_kind=%s token=%s",
+                    State.RuntimeEnabled and "on" or "off",
+                    State.EffectiveActive and "active" or "inactive",
                     mode_lbl, tostring(State.PolicyAllowed), tostring(State.PolicyReason),
                     State.RoundToken, tostring(State.Native.RestartRequired),
                     tostring(normalize_restart_kind(State.Native.RestartKind)),

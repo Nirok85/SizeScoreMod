@@ -29,8 +29,8 @@ schemaVersion = "0.0.1"
 [package]
 namespace = "goodteam"
 name = "SizeScoreMod"
-versionNumber = "1.1.3"
-description = "Scales watch points by hider size on the host in private lobbies that allow mods. Requires RE-UE4SS v4.0.0. See the README for manual installation."
+versionNumber = "1.1.4"
+description = "Scales watch points by hider body size on the host in private lobbies that allow mods (small = fewer points, large = more). Requires RE-UE4SS v4.0.0; see the README for manual installation."
 websiteUrl = "https://github.com/Nirok85/SizeScoreMod"
 containsNsfwContent = false
 

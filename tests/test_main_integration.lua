@@ -90,6 +90,31 @@ end
 
 -- Helper to create mock UE objects. The mock mirrors the two things main.lua's
 -- is_valid()/addr_hex() actually use: :IsValid() and :GetAddress().
+-- AUDIT-02: controllable io.open failure injection. A real permission/sharing error
+-- on Scripts\config.lua must NOT look like "file absent"; tests install entries here
+-- before boot or during a reload and clear them afterwards. Keyed by normalized
+-- lowercase path, affects read modes only.
+local real_io_open_all = io.open
+local IO_FAIL_MAP = {}
+io.open = function(path, mode)
+    local key = tostring(path):gsub("/", "\\"):lower()
+    local entry = IO_FAIL_MAP[key]
+    if entry == nil then
+        -- main.lua resolves the same file through its own MOD_ROOT spelling, so an
+        -- exact string match is not guaranteed: accept a suffix match too.
+        for map_key, map_entry in pairs(IO_FAIL_MAP) do
+            if #map_key <= #key and key:sub(-#map_key) == map_key then
+                entry = map_entry
+                break
+            end
+        end
+    end
+    if entry and (mode == nil or tostring(mode):find("r") ~= nil) then
+        return entry[1], entry[2], entry[3]
+    end
+    return real_io_open_all(path, mode)
+end
+
 local function make_obj(addr, props)
     local o = props or {}
     o._addr = addr
@@ -113,7 +138,10 @@ end
 local function last_policy_reason(env)
     local reason = nil
     for _, l in ipairs(env.logs) do
-        local r = l:match("Policy state: allowed=[%a]+ reason=(%S+)")
+        -- AUDIT-19: the preliminary verdict is now labelled "Session policy" so it
+        -- cannot be read as the effective scoring state.
+        local r = l:match("Session policy: allowed=[%a]+ reason=(%S+)")
+            or l:match("Policy state: allowed=[%a]+ reason=(%S+)")
         if r then reason = r end
     end
     return reason
@@ -579,6 +607,12 @@ local function setup_mock_env(opts)
         fail_write_stats = opts.fail_write_stats or false,
         fail_configure = opts.fail_configure or false,
         fail_sync_multipliers = opts.fail_sync_multipliers or false,
+        -- AUDIT-01/03/04: how many CmdWriteStats calls accept the command but fail to
+        -- produce a readable reply (the DLL applied it, the acknowledgement is lost).
+        drop_stats_writes = opts.drop_stats_writes or 0,
+        -- Content signature of the last accepted configuration, used to model the real
+        -- "equal generation is only re-accepted with compatible content" rule.
+        config_content_sig = nil,
         fail_ensure_count = opts.fail_ensure_count or 0,
         fail_commit_status_always = opts.fail_commit_status_always or false,
         fail_commit_status_remaining = opts.fail_commit_status_count or 0,
@@ -612,7 +646,7 @@ local function setup_mock_env(opts)
         ensure_dir(instance_dir)
         native_mock.stats_seq = native_mock.stats_seq + 1
         local lines = {
-            "version=1.1.3",
+            "version=" .. SizeMath.VERSION,
             "instance_id=" .. native_mock.instance_id,
             "stats_seq=" .. tostring(native_mock.stats_seq),
             "config_gen=" .. tostring(native_mock.config_gen),
@@ -747,7 +781,32 @@ local function setup_mock_env(opts)
                         return -1
                     end
                     local gen = s:match("config_gen=(%d+)")
-                    if gen then native_mock.config_gen = tonumber(gen) end
+                    -- AUDIT-04: model the real DLL generation rules: a generation LOWER
+                    -- than the accepted one is stale, and an EQUAL generation is only
+                    -- re-accepted with compatible content. Without this the harness could
+                    -- not tell a correct N+1 recovery from a silently reused N.
+                    if gen then
+                        local new_gen = tonumber(gen)
+                        local sig_lines = {}
+                        for line in (s .. "\n"):gmatch("(.-)\n") do
+                            if line ~= "" and not line:match("^config_gen=") and not line:match("^checksum=") then
+                                sig_lines[#sig_lines + 1] = line
+                            end
+                        end
+                        local body_sig = table.concat(sig_lines, "\n")
+                        if new_gen < native_mock.config_gen then
+                            native_mock.last_cmd_status = "config_gen_stale"
+                            return -1
+                        end
+                        if new_gen == native_mock.config_gen
+                            and native_mock.config_content_sig ~= nil
+                            and body_sig ~= native_mock.config_content_sig then
+                            native_mock.last_cmd_status = "config_gen_stale"
+                            return -1
+                        end
+                        native_mock.config_content_sig = body_sig
+                        native_mock.config_gen = new_gen
+                    end
                     local en = s:match("\nenabled=(%d+)") or s:match("^enabled=(%d+)")
                     if en then native_mock.enabled = tonumber(en) end
                     native_mock.abi_ok = 1
@@ -786,6 +845,12 @@ local function setup_mock_env(opts)
                     end
                     native_mock.last_mult_body = s
                     local gen = s:match("mult_gen=(%d+)")
+                    -- AUDIT-01/04: a generation lower than the accepted one is stale
+                    -- (equal or higher is accepted, like the real DLL).
+                    if gen and tonumber(gen) < native_mock.mult_gen then
+                        native_mock.last_cmd_status = "mult_gen_stale"
+                        return -1
+                    end
                     if gen then native_mock.mult_gen = tonumber(gen) end
                     local rt = s:match("\nround_token=(%d+)") or s:match("^round_token=(%d+)")
                     if rt then
@@ -810,6 +875,13 @@ local function setup_mock_env(opts)
                     native_mock.write_stats_calls = native_mock.write_stats_calls + 1
                     if native_mock.registered ~= 1 then
                         native_mock.last_cmd_status = "no_instance"
+                        return -1
+                    end
+                    -- AUDIT-01/03/07: the command IS applied (the lease is refreshed
+                    -- natively) but no readable reply is produced. Simulates a lost
+                    -- acknowledgement / unwritable stats.txt.
+                    if native_mock.drop_stats_writes and native_mock.drop_stats_writes > 0 then
+                        native_mock.drop_stats_writes = native_mock.drop_stats_writes - 1
                         return -1
                     end
                     write_mock_stats()
@@ -1011,10 +1083,24 @@ local function setup_mock_env(opts)
     if opts.seed_legacy_stats then
         write_file(this_runtime .. "\\stats.txt", opts.seed_legacy_stats)
     end
-    write_file(this_root .. "\\Scripts\\config.lua", opts.config_lua or "return {}\n")
+    -- AUDIT-02: a CONFIRMED absence must be exercised too (no config.lua at all).
+    if opts.skip_config_write then
+        os.remove(this_root .. "\\Scripts\\config.lua")
+    else
+        write_file(this_root .. "\\Scripts\\config.lua", opts.config_lua or "return {}\n")
+    end
 
     local mod_root_for_boot = this_root
+    -- AUDIT-02: inject the read failure BEFORE main.lua boots, so the first-load
+    -- (fail-closed) path is covered, not only the reload path.
+    local boot_config_path = (this_root .. "\\Scripts\\config.lua"):gsub("/", "\\"):lower()
+    if opts.io_fail_config then
+        IO_FAIL_MAP[boot_config_path] = { nil, opts.io_fail_config[1], opts.io_fail_config[2] }
+    end
     dofile(mod_root_for_boot .. "\\Scripts\\main.lua")
+    if opts.io_fail_config then
+        IO_FAIL_MAP[boot_config_path] = nil
+    end
 
     local function restore_loadlib()
         package.loadlib = orig_loadlib
@@ -1110,6 +1196,15 @@ local function setup_mock_env(opts)
         make_survivor_pair = make_survivor_pair,
         check_payload_identity = check_payload_identity,
         set_world = function(w) current_world = w end,
+        -- AUDIT-02: inject/clear a controlled io.open read failure for one path.
+        config_lua_path = this_root .. "\\Scripts\\config.lua",
+        set_io_fail = function(path, err, errno)
+            IO_FAIL_MAP[tostring(path):gsub("/", "\\"):lower()] =
+                { nil, err or "Permission denied", errno or 13 }
+        end,
+        clear_io_fail = function(path)
+            IO_FAIL_MAP[tostring(path):gsub("/", "\\"):lower()] = nil
+        end,
         world1 = world1,
         world2 = world2,
         step_loop = step_loop,
@@ -1199,7 +1294,8 @@ local status = read_file(env.status_path) or ""
 assert_true(status ~= "", "M16: status.txt written")
 local status_key_order = ordered_status_keys(status)
 assert_eq(status_key_order[1], "version", "CONTRACT #1: status.txt first key is version")
-assert_true(status:match("^version=1%.1%.3\n") ~= nil, "CONTRACT #1: status.txt starts with version=1.1.3")
+assert_true(status:match("^version=" .. SizeMath.VERSION:gsub("%.", "%%.") .. "\n") ~= nil,
+    "CONTRACT #1: status.txt starts with version=" .. SizeMath.VERSION)
 do
     local keys = status_keys(status)
     for _, k in ipairs({ "version", "seq", "mode", "allowed", "reason", "phase", "game_mode", "players", "active",
@@ -1753,12 +1849,25 @@ env_sess.opts.no_subsystem = true
 assert_eq(force_sync_and_reason(env_sess), "no_subsystem", "C1: missing subsystem -> no_subsystem")
 env_sess.opts.no_subsystem = false
 
--- M1/MED-19 fallback direction: when the GameInstance path yields nothing, the
--- FindFirstOf fallback IS used - and because it is a DIFFERENT (public) object,
--- the policy result proves which object was consumed.
+-- M1/MED-19 + AUDIT-05 fallback direction: when the GameInstance path yields
+-- nothing, the FindFirstOf fallback is used ONLY if it can be proven to belong to
+-- the current world. Without proof the session state is ambiguous and the mod fails
+-- closed (no_subsystem) instead of consuming another/previous world's policy.
 env_sess.opts.gi_invalid = true
+assert_eq(force_sync_and_reason(env_sess), "no_subsystem",
+    "AUDIT-05: an unprovable FindFirstOf fallback is refused (fail-closed)")
+assert_true(logs_contain(env_sess, "cannot be proven to belong to the current world"),
+    "AUDIT-05: the refusal is explained in the log")
+-- Same fallback object, now provably in the current world: it IS consumed, and
+-- because it is a DIFFERENT (public) object the policy result proves which one ran.
+env_sess.gs.GetWorld = function() return env_sess.world1 end
+local sub_fallback_object = FindFirstOf("OnlineSessionSubsystem")
+local fallback_orig_getworld = sub_fallback_object.GetWorld
+sub_fallback_object.GetWorld = function() return env_sess.world1 end
 assert_eq(force_sync_and_reason(env_sess), "public_lobby_blocked",
-    "MED-19: FindFirstOf fallback returns a different object (public lobby -> blocked)")
+    "AUDIT-05: a fallback provably in the current world is used (public lobby -> blocked)")
+sub_fallback_object.GetWorld = fallback_orig_getworld
+env_sess.gs.GetWorld = nil
 env_sess.opts.gi_invalid = false
 assert_eq(force_sync_and_reason(env_sess), "private_lobby_allowed",
     "MED-19: GameInstance subsystem object wins again (private lobby)")
@@ -2651,6 +2760,471 @@ assert_eq(read_file(shared_runtime .. "\\trail.txt"), nil,
     "AUDIT-12: no shared runtime/trail.txt written in isolated mode")
 env_i2.restore_loadlib()
 env_i1.restore_loadlib()
+
+-- =========================================================================
+-- AUDIT 1.1.4 REGRESSIONS
+-- =========================================================================
+
+-- Helper: write a checksum-valid stats.txt for THIS instance with an explicit
+-- stats_seq, so the single freshness rule (AUDIT-08) is exercised deterministically.
+local function write_stats_snapshot(env, seq, overrides)
+    local lines = {
+        "version=" .. SizeMath.VERSION,
+        "instance_id=" .. env.instance_token,
+        "stats_seq=" .. tostring(seq),
+        "config_gen=0",
+        "mult_gen=0",
+        "round_token=0",
+        "last_cmd_status=ok",
+        "hook_registered=1",
+        "abi_ok=1",
+        "abi_errors=0",
+        "abi_status=ok",
+        "restart_required=0",
+        "restart_kind=none",
+        "warn_count=0",
+        "last_warn_status=none",
+        "target_matches=0",
+        "target_skips=0",
+        "entry_misses=0",
+        "last_miss_status=none",
+        "roster_rows=0",
+        "param_sizes=128,128",
+        "ue4ss_version=4.0.0.0",
+        "enabled=1",
+        "reenable_count=0",
+        "match_epoch=0",
+        "lease_expired=0",
+        "hunter_fn=0",
+    }
+    for key, value in pairs(overrides or {}) do
+        local prefix = key .. "="
+        local replaced = false
+        for i = 1, #lines do
+            if lines[i]:sub(1, #prefix) == prefix then
+                lines[i] = prefix .. tostring(value)
+                replaced = true
+                break
+            end
+        end
+        if not replaced then table.insert(lines, prefix .. tostring(value)) end
+    end
+    table.insert(lines, "checksum=" .. SizeMath.fnv1a_32_lines(lines))
+    write_file(env.instance_stats_path, table.concat(lines, "\n") .. "\n")
+end
+
+-- -------------------------------------------------------------------------
+-- AUDIT-02: a config READ ERROR must never be treated as an absent file.
+-- -------------------------------------------------------------------------
+do
+    -- (a) Confirmed absence is normal: defaults apply, no config error, mod usable.
+    local env_cfg_absent = setup_mock_env({ skip_config_write = true })
+    assert_true(not logs_contain(env_cfg_absent, "config_unreadable"),
+        "AUDIT-02: a confirmed absent config.lua is not an error")
+    assert_true(not logs_contain(env_cfg_absent, "config load/reload rejected"),
+        "AUDIT-02: an absent config.lua applies built-in defaults")
+    env_cfg_absent.restore_loadlib()
+
+    -- (b) Present but unreadable at FIRST load: fail closed, never enable defaults.
+    local env_cfg_denied = setup_mock_env({ io_fail_config = { "Permission denied", 13 } })
+    env_cfg_denied.step_loop(3)
+    assert_true(logs_contain(env_cfg_denied, "config_unreadable"),
+        "AUDIT-02: an access error is reported as config_unreadable, not as an absent file")
+    assert_true(logs_contain(env_cfg_denied, "config load/reload rejected"),
+        "AUDIT-02: a present but unreadable config at first load keeps the mod OFF")
+    assert_eq(env_cfg_denied.native_mock.config_gen, 0,
+        "AUDIT-02: the unreadable config did not arm the native side with defaults")
+    env_cfg_denied.restore_loadlib()
+
+    -- (c) Read error on RELOAD keeps the last valid configuration.
+    local env_cfg_reload = setup_mock_env({ config_lua = 'return { enabled = false }\n' })
+    env_cfg_reload.step_loop(3)
+    env_cfg_reload.set_io_fail(env_cfg_reload.config_lua_path, "Permission denied", 13)
+    env_cfg_reload.reload_config('return { enabled = true }\n')
+    env_cfg_reload.step_loop(2)
+    assert_true(logs_contain(env_cfg_reload, "keeping the last valid settings"),
+        "AUDIT-02: a failed reload keeps the last valid configuration")
+    assert_true(not logs_contain(env_cfg_reload, "scoring=active"),
+        "AUDIT-02: a failed reload never silently re-enables the mod")
+    env_cfg_reload.clear_io_fail(env_cfg_reload.config_lua_path)
+    env_cfg_reload.restore_loadlib()
+
+    -- (d) Sharing violation and recovery: same fail-closed rule, and a later
+    -- successful reload applies the new file again.
+    local env_cfg_share = setup_mock_env({ config_lua = 'return { enabled = false }\n' })
+    env_cfg_share.step_loop(3)
+    env_cfg_share.set_io_fail(env_cfg_share.config_lua_path,
+        "The process cannot access the file because it is being used by another process.", 32)
+    env_cfg_share.reload_config('return { enabled = true }\n')
+    env_cfg_share.step_loop(2)
+    assert_true(logs_contain(env_cfg_share, "config_unreadable"),
+        "AUDIT-02: a sharing violation is reported as config_unreadable")
+    assert_true(logs_contain(env_cfg_share, "keeping the last valid settings"),
+        "AUDIT-02: a sharing violation keeps the last valid configuration")
+    env_cfg_share.clear_io_fail(env_cfg_share.config_lua_path)
+    env_cfg_share.reload_config('return { enabled = false, min_points = 3 }\n')
+    env_cfg_share.step_loop(2)
+    assert_true(logs_contain(env_cfg_share, "config reloaded"),
+        "AUDIT-02: the configuration reloads normally once the sharing violation is gone")
+    env_cfg_share.restore_loadlib()
+end
+
+-- -------------------------------------------------------------------------
+-- AUDIT-01: a lost multipliers acknowledgement must be retried, and returning
+-- to the previously acknowledged roster must recover before the stale timer.
+-- -------------------------------------------------------------------------
+do
+    local env_m1 = setup_mock_env({ mock_native = true })
+    assert_true(env_m1.step_until(function() return env_m1.native_mock.enabled == 1 end, 90),
+        "AUDIT-01: baseline native enabled=1 acknowledgement")
+    local acked_gen_a = env_m1.native_mock.mult_gen
+    local original_pawn2_class = env_m1.pawn2.GetClass
+
+    -- Roster B: change ps2's size, and make every acknowledgement unreadable so the
+    -- native side accepts B while Lua never learns about it.
+    local cls17 = make_obj(0x5B000100)
+    function cls17:GetFullName() return "BlueprintGeneratedClass /Game/Cube_1point7.Cube_1point7_C" end
+    env_m1.pawn2.GetClass = function() return cls17 end
+    env_m1.native_mock.drop_stats_writes = 200
+    assert_true(env_m1.step_until(function()
+        return (env_m1.native_mock.last_mult_body or ""):find("1.7000", 1, true) ~= nil
+    end, 80), "AUDIT-01: roster B reached the native IPC file")
+    local gen_b = env_m1.native_mock.mult_gen
+    assert_true(gen_b > acked_gen_a,
+        "AUDIT-01: the native side accepted roster B even though the reply was lost")
+
+    -- Return to roster A (same content as the last ACKNOWLEDGED payload) while the
+    -- generation for B is still unresolved.
+    env_m1.pawn2.GetClass = original_pawn2_class
+    env_m1.native_mock.drop_stats_writes = 0
+    local recovered_a = env_m1.step_until(function()
+        return ((env_m1.native_mock.last_mult_body or ""):find("1.5000", 1, true) ~= nil)
+            and env_m1.native_mock.last_cmd_status == "ok"
+    end, 80)
+    assert_true(recovered_a,
+        "AUDIT-01: returning to roster A is re-sent and acknowledged (no permanent loss)")
+    assert_true(not logs_contain(env_m1, "native_multipliers_stale"),
+        "AUDIT-01: recovery happens before the stale timer disarms the hook")
+    assert_true(env_m1.native_mock.sync_mult_calls >= 3,
+        "AUDIT-01: the content signature does not suppress the needed retry")
+    env_m1.restore_loadlib()
+end
+
+-- -------------------------------------------------------------------------
+-- AUDIT-03: a quick disable -> enable with a lost reply must not leave the
+-- native side disabled; the fresh enabled payload must be sent and confirmed.
+-- -------------------------------------------------------------------------
+do
+    local env_m3 = setup_mock_env({ mock_native = true })
+    assert_true(env_m3.step_until(function() return env_m3.native_mock.enabled == 1 end, 90),
+        "AUDIT-03: baseline native enabled=1 acknowledgement")
+    local configure_before = env_m3.native_mock.configure_calls
+
+    -- Disable: the native side applies enabled=0 but the reply is unreadable.
+    env_m3.native_mock.drop_stats_writes = 1
+    env_m3.console_cmds["sizescore"]("sizescore toggle", { "toggle" }, nil)
+    env_m3.step_loop(2)
+    assert_eq(env_m3.native_mock.enabled, 0, "AUDIT-03: the native side applied the disable")
+
+    -- Re-enable immediately: the outcome of the disable is UNKNOWN, so a fresh
+    -- enabled=1 payload must be sent rather than deduplicated away.
+    env_m3.console_cmds["sizescore"]("sizescore toggle", { "toggle" }, nil)
+    local resumed = env_m3.step_until(function() return env_m3.native_mock.enabled == 1 end, 80)
+    assert_true(resumed,
+        "AUDIT-03: a quick re-enable after a lost acknowledgement restores enabled=1")
+    assert_true(env_m3.native_mock.configure_calls >= configure_before + 2,
+        "AUDIT-03: the fresh enabled payload is not swallowed by the content signature")
+    assert_true(not logs_contain(env_m3, "config_gen_stale"),
+        "AUDIT-03: the re-enable did not reuse an already-accepted generation")
+    env_m3.restore_loadlib()
+end
+
+-- -------------------------------------------------------------------------
+-- AUDIT-04: a config change after a lost acknowledgement must recover at a
+-- generation HIGHER than the one the native side may already have accepted.
+-- -------------------------------------------------------------------------
+do
+    local env_m4 = setup_mock_env({ mock_native = true })
+    assert_true(env_m4.step_until(function() return env_m4.native_mock.enabled == 1 end, 90),
+        "AUDIT-04: baseline native enabled=1 acknowledgement")
+    local gen0 = env_m4.native_mock.config_gen
+
+    -- First change: native accepts it, reply lost.
+    env_m4.native_mock.drop_stats_writes = 200
+    env_m4.reload_config('return { rounding = "floor" }\n')
+    env_m4.step_loop(3)
+    local gen_n = env_m4.native_mock.config_gen
+    assert_true(gen_n > gen0, "AUDIT-04: the first changed config reached the native side")
+
+    -- Second change while the first reply is still unknown: different content must
+    -- never reuse generation N.
+    env_m4.reload_config('return { rounding = "ceil" }\n')
+    env_m4.step_loop(3)
+    env_m4.native_mock.drop_stats_writes = 0
+    local recovered4 = env_m4.step_until(function()
+        local body = read_file(env_m4.config_path) or ""
+        return env_m4.native_mock.last_cmd_status == "ok"
+            and body:find("rounding=ceil", 1, true) ~= nil
+            and env_m4.native_mock.config_gen > gen_n
+    end, 90)
+    assert_true(recovered4,
+        "AUDIT-04: a config change after a lost ack recovers at a higher generation")
+    assert_true(not logs_contain(env_m4, "config_gen_stale"),
+        "AUDIT-04: the recovery never reuses the already-accepted generation")
+    env_m4.restore_loadlib()
+end
+
+-- -------------------------------------------------------------------------
+-- AUDIT-07: CmdWriteStats that produces no new stats_seq is NOT a lease
+-- refresh; the effective state must go inactive after the bounded lifetime.
+-- -------------------------------------------------------------------------
+do
+    local env_m7 = setup_mock_env({ mock_native = true })
+    assert_true(env_m7.step_until(function() return env_m7.native_mock.enabled == 1 end, 90),
+        "AUDIT-07: baseline native enabled=1 acknowledgement")
+    env_m7.native_mock.fail_write_stats = true
+    env_m7.step_loop(45)
+    local st7 = read_file(env_m7.status_path) or ""
+    assert_true(st7:find("active=0", 1, true) ~= nil,
+        "AUDIT-07: a stats write without a new stats_seq is not accepted as a lease refresh")
+    env_m7.native_mock.fail_write_stats = false
+    local resumed7 = env_m7.step_until(function()
+        return (read_file(env_m7.status_path) or ""):find("active=1", 1, true) ~= nil
+    end, 90)
+    assert_true(resumed7, "AUDIT-07: effective state recovers after stats writes resume")
+    env_m7.restore_loadlib()
+end
+
+-- -------------------------------------------------------------------------
+-- AUDIT-08: the background health path must apply the SAME freshness rule; a
+-- stale stats_seq may not re-apply latches, and LastStatsSeq never decreases.
+-- -------------------------------------------------------------------------
+do
+    local env_m8 = setup_mock_env({ mock_native = true })
+    assert_true(env_m8.step_until(function() return env_m8.native_mock.enabled == 1 end, 90),
+        "AUDIT-08: baseline native enabled=1 acknowledgement")
+    -- Freeze the native writer so the crafted snapshots are the only source.
+    env_m8.native_mock.fail_write_stats = true
+    local base_seq = env_m8.native_mock.stats_seq + 100
+
+    -- Fresh latch: a restart_required=1 snapshot at a HIGHER seq must disarm.
+    write_stats_snapshot(env_m8, base_seq, { restart_required = 1, restart_kind = "abi", abi_ok = 0 })
+    local disarmed = env_m8.step_until(function()
+        return logs_contain(env_m8, "Native pre-hook unavailable")
+    end, 30)
+    assert_true(disarmed, "AUDIT-08: a fresh snapshot (higher stats_seq) is absorbed")
+
+    -- Stale snapshot: the same latch at a LOWER seq must be ignored entirely.
+    local env_m8b = setup_mock_env({ mock_native = true })
+    assert_true(env_m8b.step_until(function() return env_m8b.native_mock.enabled == 1 end, 90),
+        "AUDIT-08: second environment armed")
+    env_m8b.native_mock.fail_write_stats = true
+    local seq_hi = env_m8b.native_mock.stats_seq + 200
+    write_stats_snapshot(env_m8b, seq_hi, {})
+    env_m8b.step_loop(4)
+    local disarmed_stale = false
+    write_stats_snapshot(env_m8b, seq_hi - 50,
+        { restart_required = 1, restart_kind = "abi", abi_ok = 0 })
+    env_m8b.step_loop(12)
+    disarmed_stale = logs_contain(env_m8b, "Native pre-hook unavailable")
+    assert_true(not disarmed_stale,
+        "AUDIT-08: a stale (lower stats_seq) snapshot cannot apply a latch")
+    env_m8b.restore_loadlib()
+    env_m8.restore_loadlib()
+end
+
+-- -------------------------------------------------------------------------
+-- AUDIT-09: in mode 3 a change of ONLY PlayerState.CurrentBodyClass must update
+-- the multiplier on the next sync, not after the periodic full scan.
+-- -------------------------------------------------------------------------
+do
+    local env_m9 = setup_mock_env({ mock_native = true })
+    env_m9.gs.GameMode = 3
+    local hunter_cls9 = make_obj(0x5C000100)
+    function hunter_cls9:GetFullName()
+        return "BlueprintGeneratedClass /Game/BP_FirstPersonCharacter_cLeon_Character_Hunter.BP_FirstPersonCharacter_cLeon_Character_Hunter_C"
+    end
+    env_m9.pawn1.GetClass = function() return hunter_cls9 end
+    local body14 = make_obj(0x5C000200)
+    function body14:GetFullName() return "BlueprintGeneratedClass /Game/Cube_1point4.Cube_1point4_C" end
+    env_m9.ps1.CurrentBodyClass = body14
+    assert_true(env_m9.step_until(function()
+        return (read_file(env_m9.multipliers_path) or ""):find("1.4000", 1, true) ~= nil
+    end, 90), "AUDIT-09: the mode-3 detached body size reaches the native roster")
+
+    local body17 = make_obj(0x5C000300)
+    function body17:GetFullName() return "BlueprintGeneratedClass /Game/Cube_1point7.Cube_1point7_C" end
+    env_m9.ps1.CurrentBodyClass = body17
+    local updated_fast = env_m9.step_until(function()
+        return (read_file(env_m9.multipliers_path) or ""):find("1.7000", 1, true) ~= nil
+    end, 2)
+    assert_true(updated_fast,
+        "AUDIT-09: changing only CurrentBodyClass updates the roster signature immediately")
+    env_m9.restore_loadlib()
+end
+
+-- -------------------------------------------------------------------------
+-- AUDIT-10: a transiently unreadable PlayerState must not publish a partial
+-- authoritative roster; a genuinely departed player is still removed.
+-- -------------------------------------------------------------------------
+do
+    local env_m10 = setup_mock_env({ mock_native = true })
+    env_m10.step_loop(6)
+    local good_ps2_getaddress = env_m10.ps2.GetAddress
+    env_m10.ps2.GetAddress = function() error("simulated transient address failure") end
+    env_m10.step_loop(1)
+    local body10 = read_file(env_m10.multipliers_path) or ""
+    local rows10 = 0
+    for _ in body10:gmatch("\nps=") do rows10 = rows10 + 1 end
+    if body10:sub(1, 3) == "ps=" then rows10 = rows10 + 1 end
+    assert_true(rows10 ~= 1,
+        "AUDIT-10: a transient PlayerState failure never publishes a one-row partial roster")
+    assert_true(env_m10.step_until(function()
+        return (read_file(env_m10.status_path) or ""):find("roster_unreadable", 1, true) ~= nil
+    end, 8), "AUDIT-10: the transient failure is reported as roster_unreadable")
+    env_m10.ps2.GetAddress = good_ps2_getaddress
+    assert_true(env_m10.step_until(function()
+        local s = read_file(env_m10.status_path) or ""
+        return s:find("roster_unreadable", 1, true) == nil and s:find("active=1", 1, true) ~= nil
+    end, 60), "AUDIT-10: the roster recovers without a restart")
+    env_m10.restore_loadlib()
+end
+
+-- -------------------------------------------------------------------------
+-- AUDIT-11: a throwing PlayerArray PROPERTY getter must stay inside the
+-- protected read and surface as a recoverable unreadable roster.
+-- -------------------------------------------------------------------------
+do
+    local env_m11 = setup_mock_env({ mock_native = true })
+    env_m11.step_loop(6)
+    local good_array11 = env_m11.gs.PlayerArray
+    env_m11.gs.PlayerArray = nil
+    setmetatable(env_m11.gs, {
+        __index = function(_, key)
+            if key == "PlayerArray" then error("simulated throwing PlayerArray getter") end
+            return nil
+        end,
+    })
+    env_m11.step_loop(4)
+    assert_true(not logs_contain(env_m11, "internal_error"),
+        "AUDIT-11: a throwing getter is not escalated to internal_error")
+    assert_true(env_m11.step_until(function()
+        return (read_file(env_m11.status_path) or ""):find("roster_unreadable", 1, true) ~= nil
+    end, 10), "AUDIT-11: the throwing getter becomes a recoverable roster_unreadable")
+    setmetatable(env_m11.gs, nil)
+    env_m11.gs.PlayerArray = good_array11
+    assert_true(env_m11.step_until(function()
+        return (read_file(env_m11.status_path) or ""):find("roster_unreadable", 1, true) == nil
+    end, 60), "AUDIT-11: recovery after the getter stops throwing (no restart)")
+    env_m11.restore_loadlib()
+end
+
+-- -------------------------------------------------------------------------
+-- AUDIT-12: a failed/partial variation traversal must not erase the last known
+-- good size map; a new GameState clears it.
+-- -------------------------------------------------------------------------
+do
+    local env_m12 = setup_mock_env({ mock_native = true })
+    local var_cls = make_obj(0x5D000100)
+    function var_cls:GetFullName() return "BlueprintGeneratedClass /Game/Cube_1point5.Cube_1point5_C" end
+    local var_txt = make_obj(0x5D000200)
+    function var_txt:ToString() return "1.5" end
+    local function complete_variation(addr)
+        local item = make_obj(addr)
+        item.Class_2_122E65BB4F4033C2254DE1B1CBBC67DA = var_cls
+        item.ShowText_5_121F4DEB4CBC58F3C3591CA00A436D2B = var_txt
+        return item
+    end
+    local function broken_variation(addr)
+        local item = make_obj(addr)
+        setmetatable(item, {
+            __index = function(_, key)
+                if key == "Class_2_122E65BB4F4033C2254DE1B1CBBC67DA" then
+                    error("simulated partial traversal")
+                end
+                return nil
+            end,
+        })
+        return item
+    end
+
+    env_m12.gs.SurvivorVariations = make_array({ complete_variation(0x5D000300) })
+    assert_true(env_m12.step_until(function()
+        return (read_file(env_m12.status_path) or ""):find("variables_indexed=1", 1, true) ~= nil
+    end, 24), "AUDIT-12: a complete traversal publishes variables_indexed=1")
+
+    env_m12.gs.SurvivorVariations = make_array({ broken_variation(0x5D000400) })
+    env_m12.step_loop(8)
+    local st12 = read_file(env_m12.status_path) or ""
+    assert_true(st12:find("variables_indexed=1", 1, true) ~= nil,
+        "AUDIT-12: a partial traversal does not erase the last known-good size map")
+    assert_true(logs_contain(env_m12, "indexing failed partially"),
+        "AUDIT-12: the partial traversal is reported explicitly")
+
+    env_m12.gs.SurvivorVariations = make_array({})
+    env_m12.step_loop(4)
+    assert_true((read_file(env_m12.status_path) or ""):find("variables_indexed=1", 1, true) ~= nil,
+        "AUDIT-12: a transiently empty traversal keeps the recent snapshot")
+    env_m12.step_loop(70)
+    assert_true((read_file(env_m12.status_path) or ""):find("variables_indexed=0", 1, true) ~= nil,
+        "AUDIT-12: a genuinely empty GameState is accepted after the bounded grace interval")
+    env_m12.restore_loadlib()
+end
+
+-- -------------------------------------------------------------------------
+-- AUDIT-19: logs and the console toggle report switch / policy / effective
+-- scoring separately; "enabled" never implies scoring is active.
+-- -------------------------------------------------------------------------
+do
+    local env_m19 = setup_mock_env({ mock_native = true, config_lua = 'return { enabled = false }\n' })
+    env_m19.step_loop(4)
+    local logs_before19 = #env_m19.logs
+    env_m19.console_cmds["sizescore"]("sizescore toggle", { "toggle" }, nil)
+    env_m19.console_cmds["sizescore"]("sizescore toggle", { "toggle" }, nil)
+    env_m19.step_loop(3)
+    local toggle_text = table.concat(env_m19.logs, "\n")
+    local tail19 = {}
+    for i = logs_before19 + 1, #env_m19.logs do tail19[#tail19 + 1] = tostring(env_m19.logs[i]) end
+    local tail_text = table.concat(tail19, "\n")
+    assert_true(tail_text:find("switch=on", 1, true) ~= nil,
+        "AUDIT-19: the toggle reply reports the requested switch position")
+    assert_true(tail_text:find("scoring=inactive", 1, true) ~= nil,
+        "AUDIT-19: the reply states that scoring is inactive when the config disables it")
+    assert_true(tail_text:find("disabled_by_config", 1, true) ~= nil,
+        "AUDIT-19: the final block reason is included in the reply")
+    assert_true(toggle_text:find("Scoring state: switch=on", 1, true) ~= nil,
+        "AUDIT-19: the authoritative scoring-state line is logged separately")
+    assert_true(not tail_text:find("scoring=active", 1, true),
+        "AUDIT-19: no response claims active scoring from the toggle flag alone")
+    env_m19.restore_loadlib()
+end
+
+-- -------------------------------------------------------------------------
+-- AUDIT-14: the degraded fallback mirrors the native frame validation.
+-- -------------------------------------------------------------------------
+do
+    local mismatched_ps = { get = function() return make_array({ env_deg.ps1 }) end }
+    local longer_pts = { get = function() return make_array({ 45, 90 }) end }
+    local shorter_ps = { get = function() return make_array({ env_deg.ps1, env_deg.ps2 }) end }
+    local single_pts = { get = function() return make_array({ 45 }) end }
+    env_deg.look_map[env_deg.ps1._addr] = 45
+    deg_cb(nil, mismatched_ps, longer_pts)
+    assert_eq(env_deg.look_map[env_deg.ps1._addr], 45,
+        "AUDIT-14: 1/2 array lengths are rejected atomically (no prefix write)")
+    deg_cb(nil, shorter_ps, single_pts)
+    assert_eq(env_deg.look_map[env_deg.ps1._addr], 45,
+        "AUDIT-14: 2/1 array lengths are rejected atomically (no prefix write)")
+    local big_ps, big_pts = {}, {}
+    for i = 1, 1025 do
+        big_ps[i] = env_deg.ps1
+        big_pts[i] = 45
+    end
+    env_deg.look_map[env_deg.ps1._addr] = 45
+    deg_cb(nil, { get = function() return make_array(big_ps) end },
+        { get = function() return make_array(big_pts) end })
+    assert_eq(env_deg.look_map[env_deg.ps1._addr], 45,
+        "AUDIT-14: 1025/1025 is rejected (native 1024-entry cap)")
+end
 
 orig_print(string.format("MainIntegration checks=%d failures=%d", checks, failures))
 if failures > 0 then os.exit(1) end

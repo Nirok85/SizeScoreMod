@@ -45,7 +45,7 @@ rem ===========================================================================
 setlocal EnableExtensions
 
 rem Single source of truth for the release version (finding 33).
-set "SIZESCORE_MOD_VERSION=1.1.3"
+set "SIZESCORE_MOD_VERSION=1.1.4"
 
 if not defined SIZESCORE_LOCK_TIMEOUT_SEC set "SIZESCORE_LOCK_TIMEOUT_SEC=120"
 if not defined SIZESCORE_LOCK_HOLD_MAX_SEC set "SIZESCORE_LOCK_HOLD_MAX_SEC=900"

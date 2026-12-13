@@ -95,15 +95,17 @@ TEST_TIMEOUT = 300
 # EXACT counts (AUDIT_v3 HIGH-8/HIGH-9/MED-23; CROSS-FILE CONTRACT #8).
 # These are not minimums: a count that differs from the printed one fails.
 # ---------------------------------------------------------------------------
-SIZE_MATH_CHECKS_EXPECTED = 220
-MAIN_INTEGRATION_CHECKS_EXPECTED = 349
+SIZE_MATH_CHECKS_EXPECTED = 264
+MAIN_INTEGRATION_CHECKS_EXPECTED = 404
 NATIVE_SCENARIOS_EXPECTED = 39
-INSTALLER_SCENARIOS_EXPECTED = 31
+INSTALLER_SCENARIOS_EXPECTED = 32
 UE4SS_MOCK_MODES_EXPECTED = {1, 2, 3, 4, 5}
-INTEGRATION_ENV_COUNT = 20
+INTEGRATION_ENV_COUNT = 35
+# AUDIT-22: exact count printed by tests/release_checks.py ("RELEASE CHECKS PASSED (n)").
+RELEASE_CHECKS_EXPECTED = 234
 
 # CROSS-FILE CONTRACT #1: single source of truth for the release version.
-EXPECTED_VERSION = "1.1.3"
+EXPECTED_VERSION = "1.1.4"
 # CROSS-FILE CONTRACT #2: canonical IPC checksum golden payload/vector.
 GOLDEN_CONFIG_DATA_LINES = [
     "config_gen=1",
@@ -375,6 +377,19 @@ def read_build_script_version() -> Optional[str]:
 
 def read_dll_version_marker() -> Optional[str]:
     return read_dll_embedded_marker("SIZESCORE_MOD_VERSION")
+
+
+def version_define_flag() -> str:
+    """C++ /D flag that feeds the single release version into a test harness.
+
+    The native harnesses assert that stats.txt carries the production version, so
+    they must not hardcode it; run_tests.py passes the value read from
+    native/build.bat instead. Falling back to EXPECTED_VERSION keeps the flag
+    well-formed, and the version gate above fails the run if they disagree.
+    """
+    version = read_build_script_version() or EXPECTED_VERSION
+    return f'/DSIZESCORE_MOD_VERSION=\\"{version}\\"'
+
 
 
 def read_changelog_version() -> Optional[str]:
@@ -879,7 +894,7 @@ with tempfile.TemporaryDirectory(prefix="sizescore_native_test_") as tmp:
 
     exe_path = tmp_path / "test_native_hook.exe"
     cpp_path = ROOT / "tests" / "test_native_hook.cpp"
-    build_with_msvc([f'cl.exe /nologo /O2 /W4 /MD /EHsc "{cpp_path}" /Fe:"{exe_path}"'], tmp_path)
+    build_with_msvc([f'cl.exe /nologo /O2 /W4 /MD /EHsc {version_define_flag()} "{cpp_path}" /Fe:"{exe_path}"'], tmp_path)
 
     run = run_proc(
         [str(exe_path), str(tmp_path), str(GOLDEN_PAYLOAD_PATH)],
@@ -915,7 +930,7 @@ with tempfile.TemporaryDirectory(prefix="sizescore_native_test_") as tmp:
     reg_exe = tmp_path / "test_ue4ss_registration.exe"
     reg_cpp = ROOT / "tests" / "test_ue4ss_registration.cpp"
     mock_cpp = ROOT / "tests" / "mock_ue4ss.cpp"
-    build_with_msvc([f'cl.exe /nologo /O2 /W4 /MD /EHsc "{reg_cpp}" /Fe:"{reg_exe}"'], tmp_path)
+    build_with_msvc([f'cl.exe /nologo /O2 /W4 /MD /EHsc {version_define_flag()} "{reg_cpp}" /Fe:"{reg_exe}"'], tmp_path)
 
     mock_cases = [
         (1, "4,0,0,0", "4.0.0.0"),
@@ -2316,6 +2331,64 @@ with tempfile.TemporaryDirectory(prefix="sizescore_inst_test_") as tmp_inst:
                 pass
     no_transaction_leftovers()
 
+    # 9af: AUDIT-15 - the installer copies ONLY the supported distributable scripts.
+    #      Local experiments, backups and hidden files in Scripts must never reach
+    #      the game folder; the user's config.lua must still survive the upgrade.
+    scenario("installer copies only supported scripts (no debug/backup/hidden files)")
+    script_hygiene_game = make_fake_game(inst_root / "GameScriptHygiene")
+    hygiene_win64 = script_hygiene_game / "Chameleon" / "Binaries" / "Win64"
+    hygiene_mods = hygiene_win64 / "ue4ss" / "Mods"
+    hygiene_target = hygiene_mods / "SizeScoreMod"
+    hygiene_repo = inst_root / "RepoScriptHygiene"
+    shutil.copytree(
+        ROOT,
+        hygiene_repo,
+        ignore=shutil.ignore_patterns(
+            ".git", "graphify-out", "runtime", ".audit", ".agents", "__pycache__", "*.pyc", "*.tmp"
+        ),
+    )
+    hygiene_scripts = hygiene_repo / "Mod" / "SizeScoreMod" / "Scripts"
+    (hygiene_scripts / "debug.lua").write_text("return { local_experiment = true }\n", encoding="utf-8")
+    (hygiene_scripts / "config.lua.bak").write_text("return { max_multiplier = 9.9 }\n", encoding="utf-8")
+    (hygiene_scripts / ".local_secret").write_text("hidden local file\n", encoding="utf-8")
+    r_hygiene = installer_call(
+        "-NoBuild",
+        game=script_hygiene_game,
+        script=hygiene_repo / "Install-SizeScoreMod.ps1",
+    )
+    require_exit(r_hygiene, 0, "AUDIT-15 install from a source tree with stray Scripts files")
+    require((hygiene_target / "Scripts" / "main.lua").is_file(),
+            "AUDIT-15: the supported main.lua must still be installed")
+    require((hygiene_target / "Scripts" / "size_math.lua").is_file(),
+            "AUDIT-15: the supported size_math.lua must still be installed")
+    require((hygiene_target / "Scripts" / "config_defaults.lua").is_file(),
+            "AUDIT-15: the supported config_defaults.lua must still be installed")
+    require((hygiene_target / "Scripts" / "config.lua").is_file(),
+            "AUDIT-15: the template config.lua must still be installed on a fresh install")
+    for stray in ("debug.lua", "config.lua.bak", ".local_secret"):
+        require(
+            not (hygiene_target / "Scripts" / stray).exists(),
+            f"AUDIT-15: stray source file '{stray}' must not be installed",
+        )
+    # Upgrade keeps the installed user config while still ignoring stray source files.
+    hygiene_user_cfg = "-- user custom (hygiene)\nreturn { max_multiplier = 3.3 }\n"
+    (hygiene_target / "Scripts" / "config.lua").write_text(hygiene_user_cfg, encoding="utf-8")
+    r_hygiene_up = installer_call(
+        "-NoBuild",
+        game=script_hygiene_game,
+        script=hygiene_repo / "Install-SizeScoreMod.ps1",
+    )
+    require_exit(r_hygiene_up, 0, "AUDIT-15 upgrade install")
+    require(
+        (hygiene_target / "Scripts" / "config.lua").read_text(encoding="utf-8") == hygiene_user_cfg,
+        "AUDIT-15: the user config.lua is preserved across the upgrade",
+    )
+    for stray in ("debug.lua", "config.lua.bak", ".local_secret"):
+        require(
+            not (hygiene_target / "Scripts" / stray).exists(),
+            f"AUDIT-15: stray source file '{stray}' must not appear on upgrade either",
+        )
+
     require(
         scenario_count == INSTALLER_SCENARIOS_EXPECTED,
         f"Installer scenario count changed: {scenario_count} != expected {INSTALLER_SCENARIOS_EXPECTED}",
@@ -2332,6 +2405,37 @@ with tempfile.TemporaryDirectory(prefix="sizescore_inst_test_") as tmp_inst:
 # ---------------------------------------------------------------------------
 release_checks_path = ROOT / "tests" / "release_checks.py"
 require(release_checks_path.is_file(), f"Missing release checks at {release_checks_path}")
+
+
+# AUDIT-22: the packaging gate must not be satisfiable by printing any number
+# (including zero). The parsed count is compared with the exact expected value, so
+# deleting a required scenario from release_checks.py turns this run red.
+def release_check_count_gate(text: str, expected: int) -> bool:
+    match = re.search(r"RELEASE CHECKS PASSED \((\d+)\)", text or "")
+    return match is not None and int(match.group(1)) == expected
+
+
+# Self-test the gate itself (same shape as the version-gate self-test).
+require(
+    release_check_count_gate(f"RELEASE CHECKS PASSED ({RELEASE_CHECKS_EXPECTED})", RELEASE_CHECKS_EXPECTED),
+    "AUDIT-22: the release-check gate must accept the expected count",
+)
+require(
+    not release_check_count_gate("RELEASE CHECKS PASSED (0)", RELEASE_CHECKS_EXPECTED),
+    "AUDIT-22: the release-check gate must reject a fabricated zero count",
+)
+require(
+    not release_check_count_gate(
+        f"RELEASE CHECKS PASSED ({RELEASE_CHECKS_EXPECTED - 1})", RELEASE_CHECKS_EXPECTED
+    ),
+    "AUDIT-22: the release-check gate must reject a reduced count",
+)
+require(
+    not release_check_count_gate("no summary line here", RELEASE_CHECKS_EXPECTED),
+    "AUDIT-22: the release-check gate must reject a missing summary line",
+)
+print("RELEASE CHECK COUNT GATE SELF-TEST OK (exact count; zero, reduced and missing counts rejected)")
+
 release_run = run_proc(
     [sys.executable, str(release_checks_path), "--root", str(ROOT)],
     timeout=TEST_TIMEOUT,
@@ -2344,10 +2448,14 @@ elif release_run.returncode != 0:
     print(release_run.stderr, file=sys.stderr)
     raise RuntimeError(f"release_checks.py failed (exit {release_run.returncode})")
 else:
+    m_release = re.search(r"RELEASE CHECKS PASSED \((\d+)\)", release_run.stdout)
+    release_seen = int(m_release.group(1)) if m_release else -1
     require(
-        re.search(r"RELEASE CHECKS PASSED \(\d+\)", release_run.stdout) is not None,
-        "release_checks.py did not print its final 'RELEASE CHECKS PASSED (n)' line",
+        release_check_count_gate(release_run.stdout, RELEASE_CHECKS_EXPECTED),
+        "release_checks.py did not report the expected 'RELEASE CHECKS PASSED "
+        f"({RELEASE_CHECKS_EXPECTED})' count (got {release_seen})",
     )
+    print(f"RELEASE CHECK COUNT OK ({release_seen} == {RELEASE_CHECKS_EXPECTED})")
     print("RELEASE PACKAGING CHECKS PASSED")
 
 # ---------------------------------------------------------------------------

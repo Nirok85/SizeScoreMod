@@ -1143,10 +1143,27 @@ function Invoke-SizeScoreInstallOperation {
         [IO.File]::WriteAllText((Join-Path $stagingDir $TransactionMarkerName), $txGuid)
 
         Copy-Item -LiteralPath (Join-Path $sourceModDir "enabled.txt") -Destination (Join-Path $stagingDir "enabled.txt") -Force
+        # AUDIT-15: copy ONLY the explicitly supported distributable scripts. Iterating
+        # every file in Scripts shipped hidden files, .bak backups and local experiments
+        # (for example debug.lua or config.lua.bak) into the game folder. The
+        # Thunderstore build already uses a strict whitelist; the installer must match it.
+        # The user's own config.lua is not taken from here: it is preserved separately
+        # from the live installation below and substituted into staging afterwards.
         $sourceScriptsDir = Join-Path $sourceModDir "Scripts"
-        foreach ($sourceScriptFile in @(Get-ChildItem -LiteralPath $sourceScriptsDir -File -Force -ErrorAction Stop)) {
-            Copy-Item -LiteralPath $sourceScriptFile.FullName -Destination (Join-Path (Join-Path $stagingDir "Scripts") $sourceScriptFile.Name) -Force
+        $distributableScripts = @(
+            "main.lua",
+            "size_math.lua",
+            "config_defaults.lua",
+            "config.lua"
+        )
+        foreach ($scriptName in $distributableScripts) {
+            $sourceScriptFile = Join-Path $sourceScriptsDir $scriptName
+            if (-not (Test-Path -LiteralPath $sourceScriptFile -PathType Leaf)) {
+                throw "Source mod file missing: $sourceScriptFile"
+            }
+            Copy-Item -LiteralPath $sourceScriptFile -Destination (Join-Path (Join-Path $stagingDir "Scripts") $scriptName) -Force -ErrorAction Stop
         }
+        Write-Verbose ("Staged only the supported scripts: " + ($distributableScripts -join ", "))
         # Copy only the shipped native artifacts (never debug leftovers such as
         # .ilk/.pdb that an MSVC build may leave in Mod\SizeScoreMod\bin).
         foreach ($rel in @("bin\SizeScoreHook.dll", "bin\SizeScoreHook.sha256")) {

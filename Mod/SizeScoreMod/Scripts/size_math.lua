@@ -6,7 +6,7 @@ local M = {}
 -- LOW-1 / CROSS-FILE CONTRACT v1.1.2: the single source of truth for the mod
 -- version. main.lua logs it at startup, stamps it into runtime\status.txt and
 -- tests read it from here (keep in sync with thunderstore.toml).
-M.VERSION = "1.1.3"
+M.VERSION = "1.1.4"
 
 M.MAX_BASE_POINTS = 1000000
 
@@ -153,15 +153,33 @@ end
 
 --- Canonical override key for a numeric body size.
 --- Integer-valued sizes -> "%.1f" (e.g. 1.0), everything else -> trimmed "%.2f" (0.5, 1.5, 1.25).
+---
+--- AUDIT-17: the rounding rule is DECIMAL half-away-from-zero at 2 decimal places.
+--- A plain `floor(v * 100 + 0.5)` is not decimal: 1.005 and 1.015 are stored as
+--- 100.49999999999999 and 101.49999999999999, so true decimal midpoints rounded
+--- DOWN ("1.0" / "1.01"). SIZE_KEY_EPSILON (1e-9 on the scaled value) is far below
+--- the 0.5 decision boundary and far above the binary representation error, so a
+--- decimal midpoint rounds up deterministically for every supported size (<= 50).
+--- A size whose key would round to 0 is rejected: body sizes are strictly positive,
+--- so "0.0" must never become a valid override key.
+local SIZE_KEY_DECIMALS = 2
+local SIZE_KEY_SCALE = 100
+local SIZE_KEY_EPSILON = 1e-9
+
 function M.normalize_size_key(size_val)
     if not is_finite_number(size_val) or size_val <= 0 then
         return nil
     end
-    local rounded = math.floor(size_val * 100 + 0.5) / 100
+    local scaled = size_val * SIZE_KEY_SCALE
+    if not is_finite_number(scaled) then return nil end
+    local rounded = math.floor(scaled + 0.5 + SIZE_KEY_EPSILON) / SIZE_KEY_SCALE
+    if not is_finite_number(rounded) or rounded <= 0 then
+        return nil
+    end
     if math.abs(rounded - math.floor(rounded)) < 1e-9 then
         return string.format("%.1f", rounded)
     end
-    local s = string.format("%.2f", rounded)
+    local s = string.format("%." .. tostring(SIZE_KEY_DECIMALS) .. "f", rounded)
     s = s:gsub("0+$", ""):gsub("%.$", "")
     return s
 end
@@ -506,7 +524,9 @@ function M.resolve_multiplier(size_val, cfg, class_name)
         end
     end
 
-    return clamp(mult, min_m, max_m)
+    -- AUDIT-13: one precision rule for scoring, IPC and the HUD. Quantize the final
+    -- multiplier to the 4 decimals the native hook actually receives.
+    return M.quantize_multiplier(clamp(mult, min_m, max_m))
 end
 
 --- Scale integer base points according to multiplier, carry state, rounding, and min_points.
@@ -548,6 +568,60 @@ function M.scale_points(base_points, multiplier, carry, rounding, min_points)
         new_carry = 0.0
     end
     return scaled, new_carry
+end
+
+--- AUDIT-06: whitespace-trimmed session tag, or nil when the value carries no
+--- readable identifier. A tag of "", "   ", "\t" or "\n" is unknown, not a valid tag.
+function M.normalize_session_tag(raw)
+    if type(raw) ~= "string" then return nil end
+    local trimmed = raw:match("^%s*(.-)%s*$")
+    if trimmed == nil or trimmed == "" then return nil end
+    return trimmed
+end
+
+--- The session identifier that forbids mods in this game.
+M.NO_MODS_SESSION_TAG = "SearchTag_37"
+
+--- AUDIT-18: does this (already trimmed) tag list contain the no-mods identifier?
+--- The tag is treated as a list of identifiers separated by whitespace, commas,
+--- semicolons or pipes, so a different identifier that merely starts with the same
+--- text ("SearchTag_370") is NOT the no-mods tag. Concatenated identifiers without
+--- a separator are still blocked (fail-closed): only a following DIGIT continues
+--- the identifier, and the documented constraint is preserved exactly.
+function M.session_tag_blocks_mods(tag)
+    local t = M.normalize_session_tag(tag)
+    if not t then return false end
+    local needle = M.NO_MODS_SESSION_TAG
+    local pos = 1
+    while true do
+        local s, e = t:find(needle, pos, true)
+        if not s then return false end
+        local next_char = t:sub(e + 1, e + 1)
+        if next_char == "" or next_char:match("%d") == nil then
+            return true
+        end
+        pos = e + 1
+    end
+end
+
+--- AUDIT-13: shared Lua/native multiplier precision.
+--- The IPC file transmits multipliers with 4 decimals (format_invariant(mult, 4))
+--- and the native hook scales with the transmitted value. Lua must therefore round
+--- the multiplier to the SAME 4 decimals before scoring, carry, acknowledgement
+--- snapshots, hysteresis and the HUD; otherwise a raw size such as 1.39999 would
+--- be scored as 1.39999 by Lua but as 1.4000 by the native hook (62 vs 63 points).
+M.MULTIPLIER_DECIMALS = 4
+local MULTIPLIER_SCALE = 10000
+
+function M.quantize_multiplier(mult)
+    if not is_finite_number(mult) then return 1.0 end
+    local scaled = mult * MULTIPLIER_SCALE
+    if not is_finite_number(scaled) then return 1.0 end
+    local q = math.floor(scaled + 0.5 + 1e-9) / MULTIPLIER_SCALE
+    if not is_finite_number(q) or q <= 0 then return 1.0 end
+    -- Keep the documented clamp floor identical to scale_points (0.01).
+    if q < 0.01 then q = 0.01 end
+    return q
 end
 
 --- Session inspection states that must always fail closed.
@@ -643,12 +717,16 @@ function M.evaluate_session_policy(session_info, has_authority, cfg)
         if session_info.supports_mods == false then
             return false, "lobby_no_mods"
         end
-        -- H2: an empty tag is NOT a known tag (a failed conversion used to produce
-        -- "" which then counted as "mods supported" - a fail-open).
-        if type(session_info.session_tag) ~= "string" or session_info.session_tag == "" then
+        -- H2/AUDIT-06: an empty or whitespace-only tag is NOT a known tag. A failed
+        -- conversion used to produce "" (and three spaces used to pass) which then
+        -- counted as "mods supported" - a fail-open. Unknown tags fail closed.
+        local tag = M.normalize_session_tag(session_info.session_tag)
+        if not tag then
             return false, "session_tag_unknown_blocked"
         end
-        if session_info.session_tag:find("SearchTag_37", 1, true) then
+        -- AUDIT-18: match the identifier, not an arbitrary substring: a substring
+        -- test also blocked the different tag "SearchTag_370".
+        if M.session_tag_blocks_mods(tag) then
             return false, "search_tag_37_no_mods"
         end
     end

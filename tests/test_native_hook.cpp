@@ -1,4 +1,4 @@
-// Native hook test harness (v1.1.3).
+// Native hook test harness (v1.1.4).
 //
 // L7: the production DLL (Mod\SizeScoreMod\bin\SizeScoreHook.dll) no longer
 // exports the SizeScoreTest* helpers. This test therefore compiles the hook
@@ -18,11 +18,13 @@
 //      written by run_tests.py (Lua <-> C++ checksum equivalence, MED-22(c)).
 #define SIZESCORE_TEST_EXPORTS 1
 // CROSS-FILE CONTRACT #1: the version is a single macro in the .cpp (build.bat
-// passes it for the shipped DLL). The in-process harness defines the same value
-// so its stats.txt reports version=1.1.3 exactly like the production artifact.
+// passes it for the shipped DLL). run_tests.py passes the same value from
+// SIZESCORE_MOD_VERSION in native/build.bat, so the harness never carries its own
+// copy that a version bump would silently leave behind.
 #ifndef SIZESCORE_MOD_VERSION
-#define SIZESCORE_MOD_VERSION "1.1.3"
+#error "SIZESCORE_MOD_VERSION must be defined by the build (tests/run_tests.py reads it from native/build.bat)."
 #endif
+#define SIZESCORE_EXPECTED_STATS_VERSION "version=" SIZESCORE_MOD_VERSION
 #pragma comment(lib, "version.lib")
 
 #include "../native/SizeScoreHook.cpp"
@@ -396,7 +398,7 @@ int wmain(int argc, wchar_t** argv) {
         snapshot_stats();
         require_stats_str(stats_buf, "last_cmd_status", "ok", "golden config accepted with last_cmd_status=ok");
         require_str_contains(stats_buf, "config_gen=1", "golden config generation applied");
-        require_str_contains(stats_buf, "version=1.1.3", "stats.txt reports version=1.1.3");
+        require_str_contains(stats_buf, SIZESCORE_EXPECTED_STATS_VERSION, "stats.txt reports version=" SIZESCORE_MOD_VERSION);
         require_int(stats_int(stats_buf, "restart_required"), 0, "golden config does not latch a restart");
         // A checksum computed WITHOUT the canonical normalization (trailing
         // spaces/tabs kept, CR stripped) must be rejected: proves the verifier
@@ -511,7 +513,7 @@ int wmain(int argc, wchar_t** argv) {
     require_str_contains(stats_buf, "warn_count=0", "warn_count=0");
     require_str_contains(stats_buf, "restart_kind=none", "restart_kind=none");
     require_str_contains(stats_buf, "toolset=msvc", "toolset=msvc");
-    require_str_contains(stats_buf, "version=1.1.3", "stats version=1.1.3");
+    require_str_contains(stats_buf, SIZESCORE_EXPECTED_STATS_VERSION, "stats version=" SIZESCORE_MOD_VERSION);
     // CROSS-FILE CONTRACT #7: additive observability fields.
     require_str_contains(stats_buf, "entry_misses=0", "entry_misses=0 with a full roster");
     require_str_contains(stats_buf, "last_miss_status=none", "last_miss_status=none with a full roster");
@@ -2539,7 +2541,7 @@ int wmain(int argc, wchar_t** argv) {
         require_str_contains(prod_stats_buf, "instance_id=", "production stats instance_id=");
         require_str_contains(prod_stats_buf, "checksum=", "production stats checksum=");
         // CROSS-FILE CONTRACT #1 / #7: version and the additive fields ship too.
-        require_str_contains(prod_stats_buf, "version=1.1.3", "production stats version=1.1.3");
+        require_str_contains(prod_stats_buf, SIZESCORE_EXPECTED_STATS_VERSION, "production stats version=" SIZESCORE_MOD_VERSION);
         require_str_contains(prod_stats_buf, "entry_misses=", "production stats entry_misses=");
         require_str_contains(prod_stats_buf, "last_miss_status=", "production stats last_miss_status=");
         require_str_contains(prod_stats_buf, "roster_rows=", "production stats roster_rows=");
