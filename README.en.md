@@ -176,7 +176,7 @@ Copy the archive's `mod` contents to `ue4ss\Mods\SizeScoreMod` using the manual 
 After starting the game, open `<Game>\Chameleon\Binaries\Win64\ue4ss\UE4SS.log` and find the lines:
 
 ```
-[SizeScoreMod] SizeScoreMod v1.1.3 initialized (root=...).
+[SizeScoreMod] SizeScoreMod v1.1.4 initialized (root=...).
 [SizeScoreMod] Per-process instance runtime: token=1a2b3c4d dir=...\runtime\i_1a2b3c4d
 [SizeScoreMod] Native ProcessLocalScriptFunction pre-hook armed (ue4ss=4.0.0.0, abi=ok, instance=...).
 [SizeScoreMod] Policy state: allowed=true reason=private_lobby_allowed
@@ -516,7 +516,7 @@ What is checked:
 Expected output on a clean run (the numbers are fixed and asserted exactly):
 
 ```
-VERSION CONSISTENCY OK (1.1.3; size_math.lua, thunderstore.toml, native/build.bat, DLL-embedded marker, CHANGELOG heading, tests)
+VERSION CONSISTENCY OK (1.1.4; size_math.lua, thunderstore.toml, native/build.bat, DLL-embedded marker, CHANGELOG heading, tests)
 ...
 LUA UNIT GOLDEN CHECKSUM: <hash> (expected <hash>)
 LUA UNIT TESTS PASSED (golden vectors)
@@ -537,7 +537,7 @@ ALL PYTHON, LUA, INSTALLER, NATIVE C++ AND RELEASE-PACKAGING TESTS PASSED
 
 Useful options for local diagnostics: `--game-dir <path>` / `SIZESCORE_GAME_DIR` (where to look for the real `UE4SS.dll`) and `--allow-stale-dll` (deliberately accept a stale DLL; the result is marked as not release-grade, exit code `3`). The full list — `python .\tests\run_tests.py --help`.
 
-Additionally the repository contains [PROJECT_AUDIT.txt](PROJECT_AUDIT.txt) (the current audit: 37 findings, all closed in v1.1.3), the historical [AUDIT_v3.txt](AUDIT_v3.txt) (66 findings, closed in v1.1.2), [AUDIT_v2.txt](AUDIT_v2.txt) and [FULL_AUDIT.txt](FULL_AUDIT.txt) — **historical snapshots** (their statements refer to the code before remediation), the historical reports [AUDIT.txt](AUDIT.txt) / [AUDIT_REVIEW.txt](AUDIT_REVIEW.txt) and [MODLOG.md](MODLOG.md) (the log of development, fixes and checks).
+Additionally the repository contains [AUDIT_1.1.4_RU.txt](AUDIT_1.1.4_RU.txt) and [AUDIT_1.1.4_REMEDIATION_EN.md](AUDIT_1.1.4_REMEDIATION_EN.md) (the current audit: 22 findings, all closed in v1.1.4), [PROJECT_AUDIT.txt](PROJECT_AUDIT.txt) (the previous audit: 37 findings, closed in v1.1.3), the historical [AUDIT_v3.txt](AUDIT_v3.txt) (66 findings, closed in v1.1.2), [AUDIT_v2.txt](AUDIT_v2.txt) and [FULL_AUDIT.txt](FULL_AUDIT.txt) — **historical snapshots** (their statements refer to the code before remediation), the historical reports [AUDIT.txt](AUDIT.txt) / [AUDIT_REVIEW.txt](AUDIT_REVIEW.txt) and [MODLOG.md](MODLOG.md) (the log of development, fixes and checks).
 
 ---
 
@@ -570,7 +570,9 @@ SizeScoreMod/
 │   └── mock_ue4ss.cpp              UE4SS.dll mock for ABI and registration tests
 ├── .gitattributes                  EOL policy (LF) and graphify merge driver
 ├── graphify-out/                   knowledge graph for the project (code navigation)
-├── PROJECT_AUDIT.txt               current audit (37 findings, all closed in v1.1.3)
+├── AUDIT_1.1.4_RU.txt              current audit (22 findings, closed in v1.1.4)
+├── AUDIT_1.1.4_REMEDIATION_EN.md   per-finding status for v1.1.4
+├── PROJECT_AUDIT.txt               previous audit (37 findings, closed in v1.1.3)
 ├── AUDIT_v3.txt                    previous audit (66 findings, closed in v1.1.2)
 ├── AUDIT_v2.txt                    previous audit (history)
 ├── FULL_AUDIT.txt                  historical audit snapshot (superseded)
@@ -591,21 +593,21 @@ SizeScoreMod/
 
 ## Versions and releases
 
-- The current version is **v1.1.3** (v1.1.0: 57 findings of audit v2; v1.1.1: isolation of two game instances + crash-trail; v1.1.2: all 66 findings of audit v3; v1.1.3: all 37 findings of PROJECT_AUDIT).
+- The current version is **v1.1.4** (v1.1.0: 57 findings of audit v2; v1.1.1: isolation of two game instances + crash-trail; v1.1.2: all 66 findings of audit v3; v1.1.3: all 37 findings of PROJECT_AUDIT; v1.1.4: all 22 findings of the repeat audit AUDIT_1.1.4).
 - The single version source is `SIZESCORE_MOD_VERSION` in `native\build.bat`; `versionNumber` in `thunderstore.toml`, `M.VERSION` in `Mod/SizeScoreMod/Scripts/size_math.lua`, the newest release heading in `CHANGELOG.md`, `EXPECTED_VERSION` in `tests/run_tests.py` and the DLL-embedded `SIZESCORE_MOD_VERSION` marker must all match it. The build, release scripts and tests verify the whole set; `thunderstore/publish.ps1` refuses to publish the package on any mismatch, stale DLL/manifest, or hash/fingerprint mismatch. The bump procedure is documented in [thunderstore/PUBLISHING.md](thunderstore/PUBLISHING.md).
 - The Thunderstore package is built from an explicit release whitelist (the template `Scripts\config.lua` included; `runtime\`, local scripts and build byproducts excluded), and the ZIP inventory is validated against the whitelist before upload; `thunderstore/publish.ps1` supports `-Check` (local-only build + validation, no token/network/upload and no repository writes), `-Build` (the same plus keeping the validated ZIP), `-CheckAccount` (account check only) and the default mode (local checks + account + publish) — see [thunderstore/PUBLISHING.md](thunderstore/PUBLISHING.md).
 - Change history: [CHANGELOG.md](CHANGELOG.md).
 - Ready-made builds: [GitHub Releases](https://github.com/Nirok85/SizeScoreMod/releases).
 - Thunderstore: [goodteam/SizeScoreMod](https://thunderstore.io/c/meccha-chameleon/p/goodteam/SizeScoreMod/)
   — archive for manual installation with RE-UE4SS v4.0.0.
-- **Minimal install package** — `SizeScoreMod-v1.1.3-minimal.zip` from the
-  [v1.1.3 release](https://github.com/Nirok85/SizeScoreMod/releases/tag/v1.1.3):
+- **Minimal install package** — `SizeScoreMod-<version>-minimal.zip` from the
+  [newest release](https://github.com/Nirok85/SizeScoreMod/releases):
   It contains the mod, `Install-SizeScoreMod.ps1`, the license, a three-language `INSTALL.md`
   and the two `native/` files required to verify DLL fingerprints.
   Unpack it, close the game and run the installer; or copy the `Mod\SizeScoreMod` folder
   into `<Game>\Chameleon\Binaries\Win64\ue4ss\Mods\` manually.
-- A separate mod ZIP without the installer and instructions — `SizeScoreMod-v1.1.3.zip`
-  in the [v1.1.3 release](https://github.com/Nirok85/SizeScoreMod/releases/tag/v1.1.3).
+- A separate mod ZIP without the installer and instructions — `SizeScoreMod-<version>.zip`
+  in the [newest release](https://github.com/Nirok85/SizeScoreMod/releases).
 
 ---
 

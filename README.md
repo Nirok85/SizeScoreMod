@@ -176,7 +176,7 @@ ue4ss\Mods\SizeScoreMod\
 После запуска игры откройте `<Игра>\Chameleon\Binaries\Win64\ue4ss\UE4SS.log` и найдите строки:
 
 ```
-[SizeScoreMod] SizeScoreMod v1.1.3 initialized (root=...).
+[SizeScoreMod] SizeScoreMod v1.1.4 initialized (root=...).
 [SizeScoreMod] Per-process instance runtime: token=1a2b3c4d dir=...\runtime\i_1a2b3c4d
 [SizeScoreMod] Native ProcessLocalScriptFunction pre-hook armed (ue4ss=4.0.0.0, abi=ok, instance=...).
 [SizeScoreMod] Policy state: allowed=true reason=private_lobby_allowed
@@ -516,7 +516,7 @@ python .\tests\run_tests.py --game-dir "C:\Program Files (x86)\Steam\steamapps\c
 Ожидаемый вывод при чистом прогоне (числа фиксированы и проверяются точно):
 
 ```
-VERSION CONSISTENCY OK (1.1.3; size_math.lua, thunderstore.toml, native/build.bat, DLL-embedded marker, CHANGELOG heading, tests)
+VERSION CONSISTENCY OK (1.1.4; size_math.lua, thunderstore.toml, native/build.bat, DLL-embedded marker, CHANGELOG heading, tests)
 ...
 LUA UNIT GOLDEN CHECKSUM: <hash> (expected <hash>)
 LUA UNIT TESTS PASSED (golden vectors)
@@ -537,7 +537,7 @@ ALL PYTHON, LUA, INSTALLER, NATIVE C++ AND RELEASE-PACKAGING TESTS PASSED
 
 Полезные параметры для локальной диагностики: `--game-dir <path>` / `SIZESCORE_GAME_DIR` (где искать реальную `UE4SS.dll`) и `--allow-stale-dll` (осознанно принять устаревшую DLL; результат помечается как не-release-grade, код возврата `3`). Полный список — `python .\tests\run_tests.py --help`.
 
-Дополнительно в репозитории лежат [PROJECT_AUDIT.txt](PROJECT_AUDIT.txt) (актуальный аудит: 37 находок, все закрыты в v1.1.3), исторический [AUDIT_v3.txt](AUDIT_v3.txt) (66 находок, закрыты в v1.1.2), [AUDIT_v2.txt](AUDIT_v2.txt) и [FULL_AUDIT.txt](FULL_AUDIT.txt) — **исторические снимки** (их утверждения относятся к коду до remediation), исторические отчёты [AUDIT.txt](AUDIT.txt) / [AUDIT_REVIEW.txt](AUDIT_REVIEW.txt) и [MODLOG.md](MODLOG.md) (журнал разработки, исправлений и проверок).
+Дополнительно в репозитории лежат [AUDIT_1.1.4_RU.txt](AUDIT_1.1.4_RU.txt) и [AUDIT_1.1.4_REMEDIATION_EN.md](AUDIT_1.1.4_REMEDIATION_EN.md) (актуальный аудит: 22 находки, все закрыты в v1.1.4), [PROJECT_AUDIT.txt](PROJECT_AUDIT.txt) (предыдущий аудит: 37 находок, закрыты в v1.1.3), исторический [AUDIT_v3.txt](AUDIT_v3.txt) (66 находок, закрыты в v1.1.2), [AUDIT_v2.txt](AUDIT_v2.txt) и [FULL_AUDIT.txt](FULL_AUDIT.txt) — **исторические снимки** (их утверждения относятся к коду до remediation), исторические отчёты [AUDIT.txt](AUDIT.txt) / [AUDIT_REVIEW.txt](AUDIT_REVIEW.txt) и [MODLOG.md](MODLOG.md) (журнал разработки, исправлений и проверок).
 
 ---
 
@@ -570,7 +570,9 @@ SizeScoreMod/
 │   └── mock_ue4ss.cpp              мок UE4SS.dll для тестов ABI и регистрации
 ├── .gitattributes                  EOL-политика (LF) и merge-драйвер graphify
 ├── graphify-out/                   граф знаний по проекту (навигация по коду)
-├── PROJECT_AUDIT.txt               актуальный аудит (37 находок, все закрыты в v1.1.3)
+├── AUDIT_1.1.4_RU.txt              актуальный аудит (22 находки, закрыты в v1.1.4)
+├── AUDIT_1.1.4_REMEDIATION_EN.md   статус по каждой находке v1.1.4
+├── PROJECT_AUDIT.txt               предыдущий аудит (37 находок, закрыты в v1.1.3)
 ├── AUDIT_v3.txt                    предыдущий аудит (66 находок, закрыты в v1.1.2)
 ├── AUDIT_v2.txt                    предыдущий аудит (история)
 ├── FULL_AUDIT.txt                  исторический снимок аудита (superseded)
@@ -591,21 +593,21 @@ SizeScoreMod/
 
 ## Версии и релизы
 
-- Текущая версия — **v1.1.3** (v1.1.0: 57 находок аудита v2; v1.1.1: изоляция двух экземпляров игры + crash-trail; v1.1.2: все 66 находок аудита v3; v1.1.3: все 37 находок PROJECT_AUDIT).
+- Текущая версия — **v1.1.4** (v1.1.0: 57 находок аудита v2; v1.1.1: изоляция двух экземпляров игры + crash-trail; v1.1.2: все 66 находок аудита v3; v1.1.3: все 37 находок PROJECT_AUDIT; v1.1.4: все 22 находки повторного аудита AUDIT_1.1.4).
 - Единственный источник версии — `SIZESCORE_MOD_VERSION` в `native\build.bat`; с ним обязаны совпадать `versionNumber` в `thunderstore.toml`, `M.VERSION` в `Mod/SizeScoreMod/Scripts/size_math.lua`, заголовок последнего релиза в `CHANGELOG.md`, `EXPECTED_VERSION` в `tests/run_tests.py` и вшитый в DLL маркер `SIZESCORE_MOD_VERSION`. Сборка, релизные скрипты и тесты сверяют весь набор; `thunderstore/publish.ps1` отказывается публиковать пакет при любом расхождении, устаревших DLL/манифесте или несовпадении хешей/отпечатков. Порядок bump-а описан в [thunderstore/PUBLISHING.md](thunderstore/PUBLISHING.md).
 - Пакет Thunderstore собирается из явного release-whitelist (шаблонный `Scripts\config.lua` включён; `runtime\`, локальные скрипты и артефакты сборки исключены), а инвентарь ZIP сверяется с whitelist до загрузки; `thunderstore/publish.ps1` поддерживает `-Check` (локально: реальная сборка через tcli + проверки ZIP/иконки/README/TOML/версии/свежести, без токена/сети/загрузки и без записи или удаления файлов репозитория), `-Build` (то же + сохраняет проверенный ZIP), `-CheckAccount` (только проверка аккаунта) и режим по умолчанию (локальные проверки + аккаунт + публикация) — см. [thunderstore/PUBLISHING.md](thunderstore/PUBLISHING.md).
 - История изменений: [CHANGELOG.md](CHANGELOG.md).
 - Готовые сборки: [GitHub Releases](https://github.com/Nirok85/SizeScoreMod/releases).
 - Thunderstore: [goodteam/SizeScoreMod](https://thunderstore.io/c/meccha-chameleon/p/goodteam/SizeScoreMod/)
   — архив для ручной установки с RE-UE4SS v4.0.0.
-- **Минимальный установочный пакет** — `SizeScoreMod-v1.1.3-minimal.zip` из
-  [релиза v1.1.3](https://github.com/Nirok85/SizeScoreMod/releases/tag/v1.1.3):
+- **Минимальный установочный пакет** — `SizeScoreMod-<версия>-minimal.zip` из
+  [последнего релиза](https://github.com/Nirok85/SizeScoreMod/releases):
   В него входят мод, `Install-SizeScoreMod.ps1`, лицензия, трёхъязычный `INSTALL.md` и два
   файла в `native/` для проверки отпечатков DLL.
   Распаковать, закрыть игру и запустить установщик; либо вручную скопировать папку
   `Mod\SizeScoreMod` в `<Игра>\Chameleon\Binaries\Win64\ue4ss\Mods\`.
-- Отдельный ZIP мода без установщика и инструкции — `SizeScoreMod-v1.1.3.zip` в
-  [релизе v1.1.3](https://github.com/Nirok85/SizeScoreMod/releases/tag/v1.1.3).
+- Отдельный ZIP мода без установщика и инструкции — `SizeScoreMod-<версия>.zip` в
+  [последнем релизе](https://github.com/Nirok85/SizeScoreMod/releases).
 
 ---
 

@@ -176,7 +176,7 @@ ue4ss\Mods\SizeScoreMod\
 启动游戏后，打开 `<游戏>\Chameleon\Binaries\Win64\ue4ss\UE4SS.log` 并找到这些行：
 
 ```
-[SizeScoreMod] SizeScoreMod v1.1.3 initialized (root=...).
+[SizeScoreMod] SizeScoreMod v1.1.4 initialized (root=...).
 [SizeScoreMod] Per-process instance runtime: token=1a2b3c4d dir=...\runtime\i_1a2b3c4d
 [SizeScoreMod] Native ProcessLocalScriptFunction pre-hook armed (ue4ss=4.0.0.0, abi=ok, instance=...).
 [SizeScoreMod] Policy state: allowed=true reason=private_lobby_allowed
@@ -516,7 +516,7 @@ python .\tests\run_tests.py --game-dir "C:\Program Files (x86)\Steam\steamapps\c
 干净运行的预期输出（数字固定并精确校验）：
 
 ```
-VERSION CONSISTENCY OK (1.1.3; size_math.lua, thunderstore.toml, native/build.bat, DLL-embedded marker, CHANGELOG heading, tests)
+VERSION CONSISTENCY OK (1.1.4; size_math.lua, thunderstore.toml, native/build.bat, DLL-embedded marker, CHANGELOG heading, tests)
 ...
 LUA UNIT GOLDEN CHECKSUM: <hash> (expected <hash>)
 LUA UNIT TESTS PASSED (golden vectors)
@@ -537,7 +537,7 @@ ALL PYTHON, LUA, INSTALLER, NATIVE C++ AND RELEASE-PACKAGING TESTS PASSED
 
 用于本地诊断的有用参数：`--game-dir <path>` / `SIZESCORE_GAME_DIR`（在哪里查找真实的 `UE4SS.dll`）和 `--allow-stale-dll`（有意接受过期的 DLL；结果会被标记为非发布级，返回码 `3`）。完整列表见 `python .\tests\run_tests.py --help`。
 
-此外仓库中还包含 [PROJECT_AUDIT.txt](PROJECT_AUDIT.txt)（最新审计：37 项发现，已在 v1.1.3 中全部关闭）、历史审计 [AUDIT_v3.txt](AUDIT_v3.txt)（66 项发现，已在 v1.1.2 中关闭）、[AUDIT_v2.txt](AUDIT_v2.txt) 和 [FULL_AUDIT.txt](FULL_AUDIT.txt)——**历史快照**（其结论针对 remediation 之前的代码）、历史报告 [AUDIT.txt](AUDIT.txt) / [AUDIT_REVIEW.txt](AUDIT_REVIEW.txt) 以及 [MODLOG.md](MODLOG.md)（开发、修复和验证日志）。
+此外仓库中还包含 [AUDIT_1.1.4_RU.txt](AUDIT_1.1.4_RU.txt) 与 [AUDIT_1.1.4_REMEDIATION_EN.md](AUDIT_1.1.4_REMEDIATION_EN.md)（最新审计：22 项发现，已在 v1.1.4 中全部关闭）、[PROJECT_AUDIT.txt](PROJECT_AUDIT.txt)（上一轮审计：37 项发现，已在 v1.1.3 中关闭）、历史审计 [AUDIT_v3.txt](AUDIT_v3.txt)（66 项发现，已在 v1.1.2 中关闭）、[AUDIT_v2.txt](AUDIT_v2.txt) 和 [FULL_AUDIT.txt](FULL_AUDIT.txt)——**历史快照**（其结论针对 remediation 之前的代码）、历史报告 [AUDIT.txt](AUDIT.txt) / [AUDIT_REVIEW.txt](AUDIT_REVIEW.txt) 以及 [MODLOG.md](MODLOG.md)（开发、修复和验证日志）。
 
 ---
 
@@ -570,7 +570,9 @@ SizeScoreMod/
 │   └── mock_ue4ss.cpp              用于 ABI 与注册测试的 UE4SS.dll mock
 ├── .gitattributes                  EOL 策略（LF）与 merge 驱动 graphify
 ├── graphify-out/                   项目知识图谱（代码导航）
-├── PROJECT_AUDIT.txt               最新审计（37 项发现，已在 v1.1.3 中全部关闭）
+├── AUDIT_1.1.4_RU.txt              最新审计（22 项发现，已在 v1.1.4 中关闭）
+├── AUDIT_1.1.4_REMEDIATION_EN.md   v1.1.4 每项发现的状态
+├── PROJECT_AUDIT.txt               上一轮审计（37 项发现，已在 v1.1.3 中关闭）
 ├── AUDIT_v3.txt                    上一轮审计（66 项发现，已在 v1.1.2 中关闭）
 ├── AUDIT_v2.txt                    上一轮审计（历史）
 ├── FULL_AUDIT.txt                  历史审计快照（superseded）
@@ -591,7 +593,7 @@ SizeScoreMod/
 
 ## 版本与发布
 
-- 当前版本——**v1.1.3**（v1.1.0：57 项审计 v2 的发现；v1.1.1：双游戏实例隔离 + crash-trail；v1.1.2：审计 v3 的全部 66 项发现；v1.1.3：PROJECT_AUDIT 的全部 37 项发现）。
+- 当前版本——**v1.1.4**（v1.1.0：57 项审计 v2 的发现；v1.1.1：双游戏实例隔离 + crash-trail；v1.1.2：审计 v3 的全部 66 项发现；v1.1.3：PROJECT_AUDIT 的全部 37 项发现；v1.1.4：复审 AUDIT_1.1.4 的全部 22 项发现）。
 - 唯一的版本来源是 `native\build.bat` 中的 `SIZESCORE_MOD_VERSION`；`thunderstore.toml` 中的 `versionNumber`、`Mod/SizeScoreMod/Scripts/size_math.lua` 中的 `M.VERSION`、`CHANGELOG.md` 中最新发布标题、`tests/run_tests.py` 中的 `EXPECTED_VERSION` 以及 DLL 内嵌的 `SIZESCORE_MOD_VERSION` 标记都必须与之一致。构建、发布脚本和测试会校验整个集合；`thunderstore/publish.ps1` 在任何不一致、DLL/清单过期或哈希/指纹不匹配时拒绝发布。bump 流程见 [thunderstore/PUBLISHING.md](thunderstore/PUBLISHING.md)。
 - Thunderstore 包按显式 release 白名单构建（包含模板 `Scripts\config.lua`；排除 `runtime\`、本地脚本与构建产物），ZIP 清单在发布前与白名单精确比对；`thunderstore/publish.ps1` 支持 `-Check`（仅本地构建 + 校验，不使用 token/网络/上传，也不写删仓库文件）、`-Build`（同上并保留已验证的 ZIP）、`-CheckAccount`（仅账号检查）以及默认模式（本地检查 + 账号 + 发布）——见 [thunderstore/PUBLISHING.md](thunderstore/PUBLISHING.md)。
 - 变更历史：[CHANGELOG.md](CHANGELOG.md)。
@@ -599,13 +601,13 @@ SizeScoreMod/
 - Thunderstore：[goodteam/SizeScoreMod](https://thunderstore.io/c/meccha-chameleon/p/goodteam/SizeScoreMod/)
   —— 配合 RE-UE4SS v4.0.0 手动安装的压缩包。
 - **最小安装包**——来自
-  [v1.1.3 发布](https://github.com/Nirok85/SizeScoreMod/releases/tag/v1.1.3)
-  的 `SizeScoreMod-v1.1.3-minimal.zip` 包含模组、`Install-SizeScoreMod.ps1`、许可证、
+  [最新发布](https://github.com/Nirok85/SizeScoreMod/releases)
+  的 `SizeScoreMod-<版本>-minimal.zip` 包含模组、`Install-SizeScoreMod.ps1`、许可证、
   三语 `INSTALL.md` 以及校验 DLL 指纹所需的两个 `native/` 文件。
   解压、关闭游戏后运行安装器；或手动把 `Mod\SizeScoreMod` 文件夹复制到
   `<游戏>\Chameleon\Binaries\Win64\ue4ss\Mods\`。
-- 不含安装器与说明的模组 ZIP——`SizeScoreMod-v1.1.3.zip`，位于
-  [v1.1.3 发布](https://github.com/Nirok85/SizeScoreMod/releases/tag/v1.1.3)。
+- 不含安装器与说明的模组 ZIP——`SizeScoreMod-<版本>.zip`，位于
+  [最新发布](https://github.com/Nirok85/SizeScoreMod/releases)。
 
 ---
 

@@ -1,0 +1,148 @@
+SizeScoreMod 1.1.4 — Engineering Audit and Remediation Prompt
+============================================================
+
+ROLE
+Act as a senior engineer maintaining this Windows/UE4SS game mod. Work in the existing repository. Fix the findings below in priority order, preserve unrelated user changes, and keep the code, installer, tests, documentation, and release artifacts consistent. Do not publish, push, create a release, or upload packages as part of this task.
+
+PROJECT CONTEXT
+The audited working tree is D:\antigravity\mecca\SizeScoreMod, based on commit 0e835df (v1.1.3) with uncommitted changes. The working tree identifies itself as v1.1.4. Lua files are under Mod/SizeScoreMod/Scripts; native code is native/SizeScoreHook.cpp. The prior audit is AUDIT_1.1.4_RU.txt. Its line numbers refer to the audited snapshot and can shift. Recheck each finding against current source before editing. The older PROJECT_AUDIT.txt refers to a different snapshot.
+
+Audit evidence and limits
+- No confirmed critical crash or irreversible data-loss bug was found.
+- Findings are marked REPRODUCED, CODE REVIEW, or CONDITIONAL RISK. Do not report a conditional scenario as a confirmed live-game incident.
+- Prior baseline: 220 Lua math checks, 349 Lua integration checks, 39 native scenarios, 5 UE4SS registration modes, 31 installer scenarios, and 169 packaging checks passed. The full suite exited 0. Installed UE4SS.dll passed the offline version/export/CRT gate at FileVersion 4.0.0.0. These results predate fixes and are not proof that the current tree still passes.
+- No game session was run during this audit. The 1.1.3 two-player live test does not verify 1.1.4.
+- A LuaRuntime probe of the current code reproduced findings 1, 2, 6, 7, 13, 17, and 18. Finding 6 is the blank SessionTag policy bypass. Finding 18 is conditional on the game's tag format.
+- The approved 1.1.3 Thunderstore ZIP was previously 95,748 bytes, SHA-256 e75e9a68d1e3786ee8429082376d7f4b6b8955ceed515730a5cc4a3dae4b33f5. The current local file with that same name is 96,798 bytes, SHA-256 1fbda9ec8e096fa595013cad09e0d50f314c2c472a13b3f6bc8c9e96f57f008b. Its README differs from the committed Thunderstore README. The cause of replacement is unknown. Do not treat the current ZIP as the previously approved artifact.
+
+GENERAL REQUIREMENTS
+1. Inspect git status and diffs first. Preserve existing uncommitted edits. Do not reset, clean, overwrite, or silently discard user work.
+2. Verify each report against current code. Fix confirmed defects. For conditional risks, establish whether the condition is valid for this game and document the evidence. Do not make speculative behavior changes without evidence.
+3. Implement narrowly. Keep Lua and native behavior consistent, especially IPC acknowledgements, scoring math, and fail-closed lobby policy.
+4. Add focused regression coverage for each fix. Use mocked tests for failure paths and live game testing only where the acceptance criteria require it and the environment permits it.
+5. Run the existing full test suite after changes. Report exact commands, exit codes, test counts, skips, and any tests that could not run. Do not claim a live test unless performed.
+6. Update versioned documentation and artifacts only when explicitly part of the task. This prompt does not authorize GitHub or Thunderstore publication.
+7. Update AUDIT_1.1.4_RU.txt or create an English remediation log with each finding marked fixed, not reproducible, conditional, or blocked. Include files changed and verification evidence.
+
+PRIORITY 1 — HIGH
+=================
+
+1. Multiplier update can become permanently unacknowledged [REPRODUCED]
+Location: main.lua, push_native_multipliers and enforce_multipliers_freshness. Repro: acknowledge roster A at x1.4, lose the acknowledgement for B at x1.7, return to A with the same round token, then advance at least 40 ticks. The current probe made only two SyncMultipliers calls and ended in native_multipliers_stale. LastMultSig deduplication can suppress a needed retry while PendingMultGen remains open. If the DLL accepted B, it can use stale scaling until disabled.
+Task: Keep retrying the latest desired roster while its generation is unresolved, respecting bounded backoff. Clear the pending deadline only on a fresh acknowledgement for the matching generation and payload. Handle both cases where the DLL accepted B and where it rejected B.
+Acceptance: Add regression tests for both acknowledgement-loss cases. Returning to A recovers and applies A before stale-timeout disarms the hook. A genuinely stale or rejected generation still fails closed.
+
+2. Config read error is mistaken for a missing config [REPRODUCED]
+Location: main.lua, read_user_config_file/build_config; defaults in size_math.lua. A mocked io.open returning nil, "Permission denied", 13 was treated like an absent file. Built-in enabled=true can replace a user's enabled=false.
+Task: Distinguish confirmed file absence from access, sharing, and other I/O errors. Keep the last valid configuration on reload failure. On first load, fail closed with the mod disabled when a present config cannot be read.
+Acceptance: Test absent file, access denied, sharing violation, malformed file, and recovery. No read error may silently enable default settings.
+
+3. Quick disable/enable can leave native scoring disabled [CODE REVIEW]
+Location: main.lua, config push, acknowledgement handling, and native state recovery. Scenario: enabled=1 is acknowledged; the DLL accepts enabled=0 but its acknowledgement read fails; the user re-enables before the next retry. Lua may clear DisarmPending and mistake old LastConfigSig/ack state for current confirmation.
+Task: Treat a command with an unreadable or stale acknowledgement as unknown state. Force a fresh config handshake and verify enabled state and generation before reporting effective status.
+Acceptance: Simulate an accepted disable with a lost reply, then quickly re-enable with an unchanged roster. Verify a fresh enabled payload is sent, acknowledged, and scoring resumes. Also verify a rejected disable cannot leave scoring active indefinitely.
+
+4. Lost config acknowledgement can wedge config_gen_stale [CODE REVIEW]
+Location: main.lua config generation tracking; native/SizeScoreHook.cpp generation validation. Lua derives a candidate from the last acknowledged ConfigGen. If the DLL accepts generation N but its reply is lost, a changed config can reuse N. The DLL rejects different content with the same generation.
+Task: Track last-sent and last-acknowledged generations separately. On an uncertain acknowledgement, reconcile against this instance's native state or safely advance to a generation greater than the DLL's accepted generation.
+Acceptance: Simulate lost acknowledgement for N, change rounding or min_points, and recover at N+1 without restarting. Retries with identical content remain idempotent. Stale generations remain rejected.
+
+5. World transition can read another session's policy [CONDITIONAL RISK]
+Location: main.lua, GameState/world and OnlineSessionSubsystem resolution. The global fallback FindFirstOf("OnlineSessionSubsystem") does not prove that the subsystem belongs to the current GameInstance. During transitions, a valid object from another or previous world could be used.
+Task: Confirm the actual transition behavior in this game. Resolve the session subsystem from the current world/GameInstance and verify ownership. If ownership is ambiguous, block scaling until current-world state is verified.
+Acceptance: Test two live or faithfully mocked worlds where the stale world permits scaling and the current world forbids it. Lookup order must not change the result. If the scenario cannot occur, document why and mark the finding not applicable rather than adding unnecessary complexity.
+
+6. Whitespace-only SessionTag passes the private-lobby policy [REPRODUCED]
+Location: main.lua SessionTag conversion; size_math.lua evaluate_session_policy. Three spaces produced private_lobby_allowed.
+Task: Trim the converted tag before validating it. Treat empty or whitespace-only tags as unknown and fail closed.
+Acceptance: Empty string, spaces, tabs, and newline-only values return session_tag_unknown_blocked. A valid supported tag still passes. The exact SearchTag_37 restriction remains enforced.
+
+PRIORITY 2 — MEDIUM
+===================
+
+7. Failed stats write is treated as a successful lease refresh [REPRODUCED]
+Location: main.lua native_write_stats/native_lease_refresh; native CmdWriteStats. The native export returns 0 to Lua on write failure, as it does on success. pcall detects exceptions only. A LuaRuntime probe showed native_lease_refresh(true) returning true and advancing EffectiveTick without a new stats file.
+Task: Confirm a lease refresh only after observing a new stats_seq for this instance or an explicit success result with equivalent guarantees. Do not use pcall success alone.
+Acceptance: Simulate a blocked stats write for longer than the six-second lease. HUD/effective state must become inactive when native state expires. Verify recovery after writes resume and a fresh acknowledgement arrives.
+
+8. Background health polling can apply an old stats snapshot [CODE REVIEW]
+Location: main.lua absorb_native_stats and apply_latched_native_state. The command-verification path rejects stats_seq <= LastStatsSeq. The background path checks instance identity but may absorb a same-instance stale file and move LastStatsSeq backwards.
+Task: Apply one freshness rule before any stats snapshot mutates state, regardless of which caller reads it.
+Acceptance: Feed sequence values 20, 20, 19, 21 through both read paths. Only fresh sequence values may update diagnostics, latches, acknowledgements, or effective state. LastStatsSeq never decreases.
+
+9. Detached body size is absent from the roster change signature [CONDITIONAL RISK]
+Location: main.lua refresh_survivors, especially mode 3 and CurrentBodyClass. If PlayerState/Pawn addresses remain unchanged while CurrentBodyClass changes, roster_sig may remain unchanged until the periodic full scan.
+Task: Confirm the game's mode-3 body-change behavior. If this can occur, include selected-body identity in change detection or consume a reliable body-change event.
+Acceptance: Changing only CurrentBodyClass updates the multiplier on the next appropriate sync, including the x1.4 case. If the periodic delay is intentional and harmless, document the measured maximum delay and mark accordingly.
+
+10. A transient PlayerState address failure can publish a partial roster [CONDITIONAL RISK]
+Location: main.lua refresh_survivors/address handling. Invalid entries may be skipped while the overall PlayerArray read is still considered successful.
+Task: Distinguish a removed player from a transient unreadable PlayerState. Do not publish a partial authoritative roster when an active entry could not be resolved.
+Acceptance: Mock two active players, make one address unreadable for one tick, then restore it. Do not publish an incomplete roster or produce missing_entry. A genuinely departed player is removed normally.
+
+11. PlayerArray property access occurs outside protected reads [CODE REVIEW]
+Location: main.lua session info, variation indexing, roster refresh, and sync_safely. Some gs.PlayerArray property access happens before pcall, so a throwing getter can escape the intended roster_unreadable recovery and increment the global loop error count.
+Task: Read the property, array length, and entries inside one protected operation. Validate the returned type and ensure the length is a finite integer within the allowed range.
+Acceptance: A getter that throws for three ticks reports a recoverable unreadable roster, stops scaling safely, then recovers without restart when valid data returns.
+
+12. Failed or partial variation indexing can erase the size map [CODE REVIEW]
+Location: main.lua load_variations_from_gs. A zero or partial result can replace a previously valid ClassSizeMap, despite comments saying the old map is retained. VariationsLoaded may also remain true.
+Task: Distinguish a valid complete empty result from a failed or partial traversal. Preserve the last known-good snapshot for the same GameState for a bounded recovery interval. Clear it on world change.
+Acceptance: Test complete index, interrupted traversal, zero/partial data, recovery, and a new GameState. Partial failure does not erase the valid snapshot or retain another world's map indefinitely.
+
+13. Lua and native scoring use different multiplier precision [REPRODUCED]
+Location: main.lua multiplier formatting/acknowledged roster; native/SizeScoreHook.cpp apply_scale_safe. Lua produced 62 for 45 points at 1.39999, while the IPC multiplier is formatted to 1.4000 and native arithmetic produces 63. The exact x1.4 value is not affected by this specific example.
+Task: Define and apply one precision rule before scoring, IPC serialization, acknowledgement snapshots, hysteresis, and carry calculations. Avoid displaying or retaining a multiplier that differs from the value used by native scoring.
+Acceptance: Compare Lua and native results and carry over repeated awards at 1.39999, 1.4, and 1.40001. Results agree exactly under the documented precision rule.
+
+14. Degraded fallback partially edits malformed scoring arrays [CODE REVIEW]
+Location: main.lua degraded LookState hook; native frame validation in SizeScoreHook.cpp. Lua uses math.min for mismatched PlayerStates/Points lengths and lacks the native 1024-entry cap.
+Task: Match native validation before any LookState mutation. Reject mismatched lengths, invalid counts, and counts above 1024 atomically.
+Acceptance: With allow_degraded_fallback enabled, test lengths 2/1, 1/2, and 1025/1025. No score, carry, or partial array entry changes.
+
+15. Installer copies unrelated files from Scripts [CODE REVIEW]
+Location: Install-SizeScoreMod.ps1 staging copy loop. It validates required files but copies every top-level Scripts file, including hidden files, backups, and experiments.
+Task: Copy only explicitly supported distributable scripts. Preserve the installed user's config.lua through upgrades using the existing preservation logic.
+Acceptance: Put debug.lua and config.lua.bak in a test source tree. Neither is installed. Required scripts and the user's config remain correct after install and upgrade.
+
+16. The local v1.1.3 ZIP was replaced [ARTIFACT INTEGRITY]
+Location: thunderstore/build/goodteam-SizeScoreMod-1.1.3.zip and thunderstore/publish.ps1 build output. Previously approved ZIP: 95,748 bytes, SHA-256 e75e9a68d1e3786ee8429082376d7f4b6b8955ceed515730a5cc4a3dae4b33f5. Current file: 96,798 bytes, SHA-256 1fbda9ec8e096fa595013cad09e0d50f314c2c472a13b3f6bc8c9e96f57f008b. Current README matches working v1.1.4 content, not committed Thunderstore README. Cause is unknown.
+Task: Preserve this evidence. Do not overwrite or delete the current file while investigating. Identify how the artifact was replaced using build scripts, logs, timestamps, and git state. Make builds version-safe and prevent silent replacement of an existing artifact with different contents. Store or record approved artifact hashes by version.
+Acceptance: A second build of the same version either matches the recorded hash or fails with a clear mismatch. A different version writes to a different path. No approved release artifact is silently replaced. Do not claim the old approved ZIP was recovered unless its hash is verified.
+
+PRIORITY 3 — LOW
+================
+
+17. Floating-point midpoint normalization is inconsistent [REPRODUCED]
+Location: size_math.lua normalize_size_key. Observed: 1.005 becomes "1.0", 1.015 becomes "1.01", and 0.004 becomes "0.0" despite requiring a positive size.
+Task: Specify deterministic decimal midpoint behavior and reject values that normalize to zero. Apply consistently to numeric and numeric-string override keys.
+Acceptance: Add boundary tests around half-cent values, zero, and duplicate aliases. Equivalent numeric and string inputs normalize identically.
+
+18. SearchTag_37 substring check may block longer tags [CONDITIONAL RISK]
+Location: main.lua and size_math.lua session tag checks. SearchTag_370 currently returns search_tag_37_no_mods. Whether such a tag is valid in this game is unverified.
+Task: Verify the game's tag grammar. If tags are tokenized, match the exact token rather than an arbitrary substring. Preserve the exact SearchTag_37 block.
+Acceptance: Test exact SearchTag_37, SearchTag_370, and a list containing the exact tag. Document the observed game format.
+
+19. Logs and toggle response can imply scoring is active when blocked [CODE REVIEW]
+Location: main.lua policy logging and console toggle response. Policy may be logged before roster/native checks finish. Toggle reports RuntimeEnabled, which is not the final effective scoring state.
+Task: Report the requested toggle state separately from final policy, native acknowledgement, and effective scoring state. Include the final block reason after sync completes.
+Acceptance: With config enabled=false and with an unreadable roster, logs/console/status agree that scoring is inactive and state the reason. No response says scoring is active based only on RuntimeEnabled.
+
+20. ZIP validation does not compare manifest description and website URL [CODE REVIEW]
+Location: thunderstore/publish.ps1 Assert-PackageZip. It checks these manifest fields exist but does not compare them with thunderstore.toml.
+Task: Compare manifest description and website_url with the package metadata used to build the ZIP. Keep validation before any upload.
+Acceptance: A test ZIP with only description changed and one with only website_url changed are rejected. A valid package passes.
+
+21. v1.1.4 release notes and READMEs contradict the artifacts [ARTIFACT/DOCUMENTATION]
+Location: CHANGELOG.md, MODLOG.md, README.md, README.en.md, README.zh-CN.md, and local 1.1.3/1.1.4 ZIPs. CHANGELOG claims code and DLL are byte-identical to 1.1.3, but local archives differ in manifest, DLL, checksum, and size_math.lua. The DLL was rebuilt with a new version marker. All three top-level READMEs still identify 1.1.3 as current. Published GitHub/Thunderstore contents were not checked by this audit.
+Task: Reconcile every version claim with committed source and actual package contents. Correct all translations and release notes. Distinguish a rebuilt DLL/version marker from unchanged gameplay logic where applicable. Do not assert remote publication state without checking it.
+Acceptance: Version, change list, dependency instructions, archive inventory, README, manifest, and DLL marker agree for each artifact. Record ZIP hashes. Do not upload or publish in this task.
+
+22. Packaging test gate accepts a reduced check count [CODE REVIEW]
+Location: tests/run_tests.py final RELEASE CHECKS PASSED parser and tests/release_checks.py counter. The parser accepts any numeric count, including zero; the packaging script reports its accumulated count.
+Task: Enforce the expected check count or stable required scenario identifiers. Avoid a test that can be satisfied by printing a fabricated count.
+Acceptance: Removing one required scenario causes the suite to fail. The unmodified suite reports the expected count and exits 0.
+
+FINAL DELIVERABLE
+=================
+Complete the fixes and focused regressions for every confirmed issue. Report each of the 22 items as fixed, not reproducible, conditional with evidence, or blocked. Include changed paths, test commands and exact results, known limitations, and the final git status. Do not publish, upload, push, or replace release artifacts.

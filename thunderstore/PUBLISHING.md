@@ -74,7 +74,9 @@ It enforces the whole local contract:
   `build_script_sha256` (`native/build.bat`) against the manifest, **and** both
   hash markers embedded in the DLL plus the embedded `SIZESCORE_MOD_VERSION`;
 - the final ZIP inventory against the whitelist (exact entry set, per-entry
-  SHA-256, `manifest.json` fields).
+  SHA-256, `manifest.json` fields — `description` and `website_url` are compared
+  with `thunderstore.toml`, not merely checked for presence);
+- the durable approved-artifact registry described in “Approved artifacts” below.
 
 Normalization contract shared by `native/build.bat`,
 `Install-SizeScoreMod.ps1` and `publish.ps1`: read the file as text, strip a
@@ -90,6 +92,30 @@ take SHA-256 as lowercase hex. `dll_sha256` covers the raw DLL bytes.
 Same checks and real build as `-Check`, but keeps the validated ZIP in
 `thunderstore/build/`. This is the **documented local build**; do not run
 `tcli build` by hand (see “Package rules” below).
+
+### Approved artifacts (audit finding 16)
+
+`thunderstore/approved-artifacts.json` records, per version, the file name, byte
+size and SHA-256 of an explicitly approved Thunderstore ZIP. It exists because a
+same-version `-Build` once silently replaced an approved `1.1.3` artifact.
+
+- `-Check` verifies the ZIP already present in `thunderstore/build/` against the
+  registry (read-only — it never writes or deletes a ZIP).
+- `-Build` compares the produced ZIP with the record for that version. A
+  non-superseded mismatch **fails** with both hashes unless the new artifact is
+  approved explicitly.
+- **`-RecordArtifact`** approves a freshly built ZIP for the current version and
+  updates the registry. Use it only after an explicit review of the change.
+- **`-ReplaceArtifact`** is required, together with `-RecordArtifact`, when a
+  same-version ZIP with different bytes would be overwritten. A different version
+  always writes to its own path.
+- Default publish mode compares timestamp-independent content digests and refuses
+  to upload content that differs from the approved artifact.
+
+Note: `tcli` stamps build timestamps into the ZIP entries, so two builds of
+identical content have different bytes. The byte-identity guarantee therefore
+applies to the **kept** artifact and to content digests, not to a fresh
+temporary build.
 
 ### 5. Account check (network)
 
