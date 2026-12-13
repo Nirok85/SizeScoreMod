@@ -1,8 +1,8 @@
 {
   "Install-SizeScoreMod.ps1": {
-    "mtime": 1797100950.8613796,
-    "seen": 1797104310.5276499,
-    "ast_hash": "be282475c8577498cc37478d7d85e85c",
+    "mtime": 1797149473.8063805,
+    "seen": 1797168592.2847064,
+    "ast_hash": "6827b6a532715b1c4e87f91f21513394",
     "semantic_hash": ""
   },
   "Mod/SizeScoreMod/Scripts/config.lua": {
@@ -12,16 +12,16 @@
     "semantic_hash": "a52486d63587cfffc9738db0d76e5446"
   },
   "Mod/SizeScoreMod/Scripts/main.lua": {
-    "mtime": 1797104659.7348726,
-    "seen": 1797104759.04636,
-    "ast_hash": "977f0441d85dfc84e0c3af40324a8e64",
+    "mtime": 1797148856.516378,
+    "seen": 1797168592.2847276,
+    "ast_hash": "9b00e95af19966675531b530037a576d",
     "semantic_hash": ""
   },
   "Mod/SizeScoreMod/Scripts/size_math.lua": {
-    "mtime": 1797084042.0421782,
-    "seen": 1797090688.4418595,
-    "ast_hash": "264cb863c2ce8d9accbea5b1a46e7c0f",
-    "semantic_hash": "264cb863c2ce8d9accbea5b1a46e7c0f"
+    "mtime": 1797148758.311124,
+    "seen": 1797168592.2847307,
+    "ast_hash": "c47423e245c58c0bfd00bc7be79dfc88",
+    "semantic_hash": ""
   },
   "native/SizeScoreHook.cpp": {
     "mtime": 1797101237.095631,
@@ -30,27 +30,27 @@
     "semantic_hash": ""
   },
   "tests/run_tests.py": {
-    "mtime": 1797101017.6117084,
-    "seen": 1797104310.5276818,
-    "ast_hash": "4520d46436a2a09be043980c1e5e7abb",
+    "mtime": 1797149530.674654,
+    "seen": 1797168592.2847424,
+    "ast_hash": "caa3406234b33103878072c1e3b36761",
     "semantic_hash": ""
   },
   "tests/test_native_hook.cpp": {
-    "mtime": 1797101245.3837206,
-    "seen": 1797104310.5276852,
-    "ast_hash": "5b08cb5a5a9d58683bc7adbb6c4c32bf",
+    "mtime": 1797110990.6194537,
+    "seen": 1797168592.2847471,
+    "ast_hash": "faae63f209ea642b0dded885e9cf97f7",
     "semantic_hash": ""
   },
   "tests/test_size_math.lua": {
-    "mtime": 1797084159.8790271,
-    "seen": 1797090688.4418716,
-    "ast_hash": "3cbf22f4cd883013bf8c0003c9b7257b",
-    "semantic_hash": "3cbf22f4cd883013bf8c0003c9b7257b"
+    "mtime": 1797148704.5915434,
+    "seen": 1797168592.284749,
+    "ast_hash": "d35d6fefcd876392a7c735f72c5ffe00",
+    "semantic_hash": ""
   },
   "MODLOG.md": {
-    "mtime": 1797104725.850736,
-    "seen": 1797104759.0463917,
-    "ast_hash": "7a6a6cee157bd6dd5a9bc422d7229956",
+    "mtime": 1797149852.7790008,
+    "seen": 1797168592.2847874,
+    "ast_hash": "b07efb67a712a8bf3ecdab656eb6134a",
     "semantic_hash": ""
   },
   "Mod/SizeScoreMod/enabled.txt": {
@@ -60,9 +60,9 @@
     "semantic_hash": "68b329da9893e34099c7d8ad5cb9c940"
   },
   "README.md": {
-    "mtime": 1797104554.7317295,
-    "seen": 1797104759.0463977,
-    "ast_hash": "d36bd0313f173f81e06c287a7a4f289a",
+    "mtime": 1797149178.6773167,
+    "seen": 1797168592.2847974,
+    "ast_hash": "e0154591c374c2fa35b035f57e18d01b",
     "semantic_hash": ""
   },
   "tests/requirements.txt": {
@@ -96,15 +96,15 @@
     "semantic_hash": "be84aa9c4ec80f292c9fc66ac3dfcc45"
   },
   "tests/test_main_integration.lua": {
-    "mtime": 1797104661.9324558,
-    "seen": 1797104759.0463722,
-    "ast_hash": "4ea4739cccb85ade6f89350dfdc19a42",
+    "mtime": 1797149488.0653608,
+    "seen": 1797168592.2847447,
+    "ast_hash": "e755f00d05b6c39bfcfc14d3bb52f996",
     "semantic_hash": ""
   },
   "tests/test_ue4ss_registration.cpp": {
-    "mtime": 1797101871.863671,
-    "seen": 1797104310.5276885,
-    "ast_hash": "d07b1848cfe5677eee929763066e6e78",
+    "mtime": 1797110990.620591,
+    "seen": 1797168592.2847512,
+    "ast_hash": "927a89fd828e7947cabbfadab00f8b25",
     "semantic_hash": ""
   },
   "FULL_AUDIT.txt": {
@@ -120,33 +120,33 @@
     "semantic_hash": ""
   },
   "CHANGELOG.md": {
-    "mtime": 1797104723.7968533,
-    "seen": 1797104759.0463886,
-    "ast_hash": "c60cd3febe049a8f83965508d221c0d7",
+    "mtime": 1797149134.4478207,
+    "seen": 1797168592.2847803,
+    "ast_hash": "40aebe97ad3dd6c9cc2c20ae84d90490",
     "semantic_hash": ""
   },
   "README.en.md": {
-    "mtime": 1797104554.7421517,
-    "seen": 1797104759.0463965,
-    "ast_hash": "2a3a6ef1764c12375357067554b00b20",
+    "mtime": 1797149178.6783164,
+    "seen": 1797168592.2847948,
+    "ast_hash": "c556edeb295ad143fe5026a625869670",
     "semantic_hash": ""
   },
   "README.zh-CN.md": {
-    "mtime": 1797104554.7503512,
-    "seen": 1797104759.0463996,
-    "ast_hash": "75f24c0f382bd968f843f655bed28ffa",
+    "mtime": 1797149178.6783164,
+    "seen": 1797168592.2847998,
+    "ast_hash": "9a8c83b49fe7090de2be35073f4083cc",
     "semantic_hash": ""
   },
   "thunderstore/PUBLISHING.md": {
-    "mtime": 1797101331.5456662,
-    "seen": 1797104310.5277166,
-    "ast_hash": "d52e97652ab6fd841f8951e8871fff63",
+    "mtime": 1797149394.381637,
+    "seen": 1797168592.284807,
+    "ast_hash": "1812932ffdb5702be8dff4841664227d",
     "semantic_hash": ""
   },
   "thunderstore/README.md": {
-    "mtime": 1797101327.7177281,
-    "seen": 1797104310.5277178,
-    "ast_hash": "9e98a4d3c272663f2e4ec3247bafdcec",
+    "mtime": 1797107210.7062678,
+    "seen": 1797168592.284809,
+    "ast_hash": "44e2eeab41a6ba9e43c935c46feea39a",
     "semantic_hash": ""
   },
   "thunderstore/icon.png": {
@@ -162,10 +162,10 @@
     "semantic_hash": "4142c5902367f6b4b4ab746204ca2c50"
   },
   "thunderstore/publish.ps1": {
-    "mtime": 1797085516.5432882,
-    "seen": 1797090688.4418762,
-    "ast_hash": "ee5347b16710b93e48d1d612c6d648cb",
-    "semantic_hash": "ee5347b16710b93e48d1d612c6d648cb"
+    "mtime": 1797149073.4942589,
+    "seen": 1797168592.2847595,
+    "ast_hash": "6476d949a757e51df59be443e0509898",
+    "semantic_hash": ""
   },
   "AUDIT_v3.txt": {
     "mtime": 1797063911.7367897,
@@ -174,10 +174,10 @@
     "semantic_hash": ""
   },
   "tests/release_checks.py": {
-    "mtime": 1797086811.2703285,
-    "seen": 1797090688.441865,
-    "ast_hash": "c2a81050fb9942055beef611a425d878",
-    "semantic_hash": "c2a81050fb9942055beef611a425d878"
+    "mtime": 1797149005.351372,
+    "seen": 1797168592.2847395,
+    "ast_hash": "1fca79e344d14f0f20c85851daa61ec1",
+    "semantic_hash": ""
   },
   "PROJECT_AUDIT.txt": {
     "mtime": 1797082409.5376537,
@@ -190,5 +190,35 @@
     "seen": 1797090688.4418867,
     "ast_hash": "19dee97596c9c27686014349f8c13401",
     "semantic_hash": "19dee97596c9c27686014349f8c13401"
+  },
+  "thunderstore/approved-artifacts.json": {
+    "mtime": 1797149760.612682,
+    "seen": 1797168592.2847533,
+    "ast_hash": "d38881668b3a18b6b215822cff8b4b43",
+    "semantic_hash": ""
+  },
+  "AUDIT_1.1.4_REMEDIATION_EN.md": {
+    "mtime": 1797149915.0082316,
+    "seen": 1797168592.2847648,
+    "ast_hash": "e649eebddb3d8afaf84665a889e123a1",
+    "semantic_hash": ""
+  },
+  "AUDIT_1.1.4_RU.txt": {
+    "mtime": 1797147520.671643,
+    "seen": 1797168592.2847672,
+    "ast_hash": "41b41266da28b28b56c87ce9116a4e3e",
+    "semantic_hash": ""
+  },
+  "AUDIT_FIX_PROMPT_1.1.4_EN.txt": {
+    "mtime": 1797147734.9256024,
+    "seen": 1797168592.2847693,
+    "ast_hash": "e8138794834fb64a6ff39bc43a6fe3dc",
+    "semantic_hash": ""
+  },
+  "INSTALL.md": {
+    "mtime": 1797168564.4478517,
+    "seen": 1797168592.2847848,
+    "ast_hash": "e0bffbac4f40fa7cf1fbc56f101ff88d",
+    "semantic_hash": ""
   }
 }
